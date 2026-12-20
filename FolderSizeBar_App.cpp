@@ -1,18 +1,16 @@
 // ============================================================================
-// FolderSizeBar 独立桌面版 v1.4
+// FolderSizeBar 独立桌面版 v1.5
 // ============================================================================
-// v1.4 全面升级:
-//   1. 可自定义单击选中「文件」或「文件夹」时是否切换为属性模式，并自由勾选
-//      要显示的属性字段（大小、类型、修改时间、创建时间、系统属性、完整路径）
-//   2. 空间条全部文字栏（含文件/目录属性徽章、左侧标题、悬停文字）按当前字体
-//      实时测量自适应伸缩，同时支持「自动伸缩」或「固定宽度」自定义
-//   3. 支持自定义程序字体与字号（内置常用字体下拉 + 系统字体选择对话框）
-//   4. 支持自定义空间条吸附位置（顶部/底部）、与资源管理器窗口是否重叠
-//      （内嵌重叠 / 外侧贴靠不重叠）、满屏/最大化策略及垂直偏移微调
-//   5. 3 秒极速崩溃/卡顿详细诊断报告（SEH + terminate + 3秒UI心跳看门狗，
-//      输出系统版本、模块偏移调用栈、最近20条运行事件、配置快照与 MiniDump）
-//   6. 支持自定义 5 种运行状态图标（活跃/扫描/空闲/属性模式/异常），
-//      同时作用于系统托盘图标与空间条左侧状态图标（支持 .ico/.png/.bmp）
+// v1.5 调整与优化:
+//   1. 空间条外观独立自定义：绘制样式（扁平/立体渐变/胶囊/极简线框）、背景模式
+//      （自动深浅色/浅色/深色/自定义背景与文字色）、配色主题、高度、透明度、圆角、色块间距
+//   2. 中英文字体独立自定义：分别指定中文（CJK）与英文/数字（ASCII）字体及字号，
+//      混合排版实时精准测量与省略
+//   3. 简化底部吸附方式：精简为「窗口底部内嵌重叠」或「窗口底部外侧贴靠」（自动防出界）
+//   4. 属性显示顺序拖拽排序：设置窗口内置支持复选框 + 鼠标上下拖拽排序的原生列表，
+//      即时调整文件/文件夹属性显示顺序与开关
+//   5. 自定义托盘图标与设置界面程序图标：独立配置程序窗口图标及各运行状态托盘图标
+//   6. 保留 3 秒极速崩溃/卡顿详细诊断报告、多标签追踪与无闪烁缩放重绘
 // ============================================================================
 
 #define NOMINMAX
@@ -28,6 +26,7 @@
 #include <gdiplus.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -78,51 +77,77 @@ constexpr UINT kMenuExit             = 2004;
 // 设置窗口控件 ID
 constexpr int IDC_EDIT_IDLE_TITLE    = 3001;
 constexpr int IDC_COMBO_THEME        = 3002;
-constexpr int IDC_EDIT_HEIGHT        = 3003;
-constexpr int IDC_EDIT_OPACITY       = 3004;
-constexpr int IDC_EDIT_RADIUS        = 3005;
-constexpr int IDC_COMBO_FONT         = 3006;
-constexpr int IDC_EDIT_FONT_SIZE     = 3007;
-constexpr int IDC_BTN_PICK_FONT      = 3008;
-constexpr int IDC_COMBO_LABEL_MODE   = 3009;
-constexpr int IDC_EDIT_LABEL_WIDTH   = 3010;
+constexpr int IDC_COMBO_BAR_STYLE    = 3003;
+constexpr int IDC_COMBO_BG_MODE      = 3004;
+constexpr int IDC_BTN_PICK_BG_COLOR  = 3005;
+constexpr int IDC_BTN_PICK_TXT_COLOR = 3006;
+constexpr int IDC_EDIT_HEIGHT        = 3007;
+constexpr int IDC_EDIT_OPACITY       = 3008;
+constexpr int IDC_EDIT_RADIUS        = 3009;
+constexpr int IDC_EDIT_SEG_GAP       = 3010;
+constexpr int IDC_CHK_SHOW_BORDER    = 3011;
 
-constexpr int IDC_COMBO_DOCK_POS     = 3011;
-constexpr int IDC_COMBO_DOCK_OVERLAP = 3012;
-constexpr int IDC_COMBO_MAX_BEHAVIOR = 3013;
-constexpr int IDC_EDIT_OFFSET_Y      = 3014;
+constexpr int IDC_COMBO_FONT_CN      = 3012;
+constexpr int IDC_BTN_PICK_FONT_CN   = 3013;
+constexpr int IDC_COMBO_FONT_EN      = 3014;
+constexpr int IDC_BTN_PICK_FONT_EN   = 3015;
+constexpr int IDC_EDIT_FONT_SIZE     = 3016;
+constexpr int IDC_COMBO_LABEL_MODE   = 3017;
+constexpr int IDC_EDIT_LABEL_WIDTH   = 3018;
+
+constexpr int IDC_COMBO_BOTTOM_DOCK  = 3019;
 
 constexpr int IDC_CHK_FILE_INFO      = 3020;
 constexpr int IDC_CHK_FOLDER_INFO    = 3021;
-constexpr int IDC_CHK_PROP_SIZE      = 3022;
-constexpr int IDC_CHK_PROP_TYPE      = 3023;
-constexpr int IDC_CHK_PROP_MODIFIED  = 3024;
-constexpr int IDC_CHK_PROP_CREATED   = 3025;
-constexpr int IDC_CHK_PROP_ATTRS     = 3026;
-constexpr int IDC_CHK_PROP_PATH      = 3027;
+constexpr int IDC_LIST_PROP_ORDER    = 3022;
 
-constexpr int IDC_EDIT_ICON_ACTIVE   = 3030;
-constexpr int IDC_EDIT_ICON_SCAN     = 3031;
-constexpr int IDC_EDIT_ICON_IDLE     = 3032;
-constexpr int IDC_EDIT_ICON_PROP     = 3033;
-constexpr int IDC_EDIT_ICON_ERROR    = 3034;
-constexpr int IDC_BTN_BROWSE_ACTIVE  = 3040;
-constexpr int IDC_BTN_BROWSE_SCAN    = 3041;
-constexpr int IDC_BTN_BROWSE_IDLE    = 3042;
-constexpr int IDC_BTN_BROWSE_PROP    = 3043;
-constexpr int IDC_BTN_BROWSE_ERROR   = 3044;
+constexpr int IDC_EDIT_ICON_APP      = 3030;
+constexpr int IDC_EDIT_ICON_ACTIVE   = 3031;
+constexpr int IDC_EDIT_ICON_SCAN     = 3032;
+constexpr int IDC_EDIT_ICON_IDLE     = 3033;
+constexpr int IDC_EDIT_ICON_PROP     = 3034;
+constexpr int IDC_EDIT_ICON_ERROR    = 3035;
+constexpr int IDC_BTN_BROWSE_APP     = 3040;
+constexpr int IDC_BTN_BROWSE_ACTIVE  = 3041;
+constexpr int IDC_BTN_BROWSE_SCAN    = 3042;
+constexpr int IDC_BTN_BROWSE_IDLE    = 3043;
+constexpr int IDC_BTN_BROWSE_PROP    = 3044;
+constexpr int IDC_BTN_BROWSE_ERROR   = 3045;
 
 constexpr int IDC_BTN_SAVE           = 3050;
 constexpr int IDC_BTN_RESET          = 3051;
 constexpr int IDC_BTN_OPEN_LOGS      = 3052;
 
+// 属性字段 ID (用于拖拽排序与显示控制)
+constexpr int kPropCount = 6;
+enum PropFieldId : int {
+    PROP_SIZE     = 0,
+    PROP_TYPE     = 1,
+    PROP_MODIFIED = 2,
+    PROP_CREATED  = 3,
+    PROP_ATTRS    = 4,
+    PROP_PATH     = 5
+};
+
+const wchar_t* GetPropFieldDisplayName(int propId) {
+    switch (propId) {
+        case PROP_SIZE:     return L"大小 (含精确字节)";
+        case PROP_TYPE:     return L"文件 / 文件夹类型";
+        case PROP_MODIFIED: return L"修改时间";
+        case PROP_CREATED:  return L"创建时间";
+        case PROP_ATTRS:    return L"系统属性 (只读/隐藏/系统)";
+        case PROP_PATH:     return L"完整路径";
+        default:            return L"未知属性";
+    }
+}
+
 // 运行状态枚举（用于动态切换托盘与空间条状态图标）
 enum class AppVisualState : int {
-    Active   = 0, // 正常吸附并显示目录空间条
-    Scanning = 1, // 正在扫描 NTFS 索引
-    Idle     = 2, // 空闲 / 未选中 NTFS 目录 / 已暂停
-    FileProp = 3, // 单击选中文件或文件夹的属性模式
-    Error    = 4  // 异常 / 发生过卡顿或错误
+    Active   = 0,
+    Scanning = 1,
+    Idle     = 2,
+    FileProp = 3,
+    Error    = 4
 };
 
 // ----------------------------------------------------------------------------
@@ -130,30 +155,38 @@ enum class AppVisualState : int {
 // ----------------------------------------------------------------------------
 struct UserSettings {
     std::wstring customIdleTitle      = L"空间条 (仅支持本地 NTFS 盘)";
-    std::wstring fontName             = L"Microsoft YaHei UI";
+
+    // 中英文字体分离
+    std::wstring fontNameCN           = L"Microsoft YaHei UI";
+    std::wstring fontNameEN           = L"Segoe UI";
     int          fontSize             = 9;    // 7 ~ 18 pt
+
+    // 空间条外观样式独立配置
+    int          barStyle             = 0;    // 0=扁平现代, 1=立体渐变, 2=胶囊分段, 3=极简线框
+    int          barBgMode            = 0;    // 0=跟随系统深浅色, 1=浅色, 2=深色, 3=自定义颜色
+    COLORREF     customBgColor        = RGB(32, 34, 40);
+    COLORREF     customTextColor      = RGB(240, 242, 245);
+    int          colorTheme           = 0;    // 0=默认多彩, 1=柔和莫兰迪, 2=商务蓝橙, 3=科技霓虹
     int          barHeight            = 36;   // 28 ~ 64 px
     int          barOpacity           = 245;  // 140 ~ 255
-    int          cornerRadius         = 4;    // 0 ~ 10 px
-    int          colorTheme           = 0;    // 0=默认多彩, 1=柔和莫兰迪, 2=商务蓝橙, 3=科技霓虹
+    int          cornerRadius         = 4;    // 0 ~ 12 px
+    int          segmentGap           = 2;    // 0 ~ 8 px
+    bool         showBorder           = true;
 
     int          labelWidthMode       = 0;    // 0=随字体内容自动伸缩, 1=固定宽度
     int          labelMaxWidth        = 420;  // 140 ~ 700 px
 
-    int          dockPosition         = 0;    // 0=底部, 1=顶部
-    int          dockOverlap          = 0;    // 0=内嵌重叠, 1=外侧贴靠不重叠
-    int          maximizedBehavior    = 0;    // 0=跟随上述设置(防出界), 1=满屏强制内嵌重叠, 2=满屏贴靠工作区边缘
-    int          dockOffsetY          = 0;    // -120 ~ 120 px
+    // 简化后的底部吸附模式：0=窗口底部内嵌重叠, 1=窗口底部外侧贴靠
+    int          bottomDockMode       = 0;
 
+    // 选中项属性模式 + 拖拽自定义顺序
     bool         showSelectedFileInfo   = true;
     bool         showSelectedFolderInfo = false;
-    bool         propShowSize           = true;
-    bool         propShowType           = true;
-    bool         propShowModified       = true;
-    bool         propShowCreated        = false;
-    bool         propShowAttrs          = true;
-    bool         propShowPath           = false;
+    std::array<bool, kPropCount> propEnabled = { true, true, true, false, true, false };
+    std::array<int, kPropCount>  propOrder   = { PROP_SIZE, PROP_TYPE, PROP_MODIFIED, PROP_ATTRS, PROP_CREATED, PROP_PATH };
 
+    // 自定义程序图标 & 5 种状态托盘图标
+    std::wstring iconPathAppWindow;
     std::wstring iconPathActive;
     std::wstring iconPathScanning;
     std::wstring iconPathIdle;
@@ -185,39 +218,81 @@ std::wstring ReadIniStr(const wchar_t* sec, const wchar_t* key, const std::wstri
     return buf;
 }
 
+std::array<int, kPropCount> ParsePropOrder(const std::wstring& str) {
+    std::array<int, kPropCount> result = { PROP_SIZE, PROP_TYPE, PROP_MODIFIED, PROP_ATTRS, PROP_CREATED, PROP_PATH };
+    std::array<bool, kPropCount> seen{};
+    std::vector<int> parsed;
+    std::wstringstream ss(str);
+    std::wstring tok;
+    while (std::getline(ss, tok, L',')) {
+        try {
+            int v = std::stoi(tok);
+            if (v >= 0 && v < kPropCount && !seen[static_cast<size_t>(v)]) {
+                seen[static_cast<size_t>(v)] = true;
+                parsed.push_back(v);
+            }
+        } catch (...) {}
+    }
+    for (int i = 0; i < kPropCount; ++i) {
+        if (!seen[static_cast<size_t>(i)]) parsed.push_back(i);
+    }
+    for (int i = 0; i < kPropCount; ++i) {
+        result[static_cast<size_t>(i)] = parsed[static_cast<size_t>(i)];
+    }
+    return result;
+}
+
+std::wstring SerializePropOrder(const std::array<int, kPropCount>& order) {
+    std::wostringstream oss;
+    for (int i = 0; i < kPropCount; ++i) {
+        if (i > 0) oss << L",";
+        oss << order[static_cast<size_t>(i)];
+    }
+    return oss.str();
+}
+
 UserSettings LoadUserSettings() {
     UserSettings s{};
     std::wstring ini = GetIniPath();
-    s.customIdleTitle        = ReadIniStr(L"General", L"CustomIdleTitle", s.customIdleTitle, ini);
-    s.fontName               = ReadIniStr(L"Appearance", L"FontName", s.fontName, ini);
-    if (s.fontName.empty()) s.fontName = L"Microsoft YaHei UI";
-    s.fontSize               = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"FontSize", 9, ini.c_str())), 7, 18);
-    s.barHeight              = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"BarHeight", 36, ini.c_str())), 28, 64);
-    s.barOpacity             = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"BarOpacity", 245, ini.c_str())), 140, 255);
-    s.cornerRadius           = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"CornerRadius", 4, ini.c_str())), 0, 10);
-    s.colorTheme             = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"ColorTheme", 0, ini.c_str())), 0, 3);
-    s.labelWidthMode         = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"LabelWidthMode", 0, ini.c_str())), 0, 1);
-    s.labelMaxWidth          = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"LabelMaxWidth", 420, ini.c_str())), 140, 700);
+    s.customIdleTitle = ReadIniStr(L"General", L"CustomIdleTitle", s.customIdleTitle, ini);
 
-    s.dockPosition           = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Docking", L"DockPosition", 0, ini.c_str())), 0, 1);
-    s.dockOverlap            = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Docking", L"DockOverlap", 0, ini.c_str())), 0, 1);
-    s.maximizedBehavior      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Docking", L"MaximizedBehavior", 0, ini.c_str())), 0, 2);
-    s.dockOffsetY            = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Docking", L"DockOffsetY", 0, ini.c_str())), -120, 120);
+    s.fontNameCN = ReadIniStr(L"Font", L"FontNameCN", s.fontNameCN, ini);
+    s.fontNameEN = ReadIniStr(L"Font", L"FontNameEN", s.fontNameEN, ini);
+    if (s.fontNameCN.empty()) s.fontNameCN = L"Microsoft YaHei UI";
+    if (s.fontNameEN.empty()) s.fontNameEN = L"Segoe UI";
+    s.fontSize = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Font", L"FontSize", 9, ini.c_str())), 7, 18);
+
+    s.barStyle        = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"BarStyle", 0, ini.c_str())), 0, 3);
+    s.barBgMode       = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"BarBgMode", 0, ini.c_str())), 0, 3);
+    s.customBgColor   = static_cast<COLORREF>(GetPrivateProfileIntW(L"Appearance", L"CustomBgColor", RGB(32, 34, 40), ini.c_str()));
+    s.customTextColor = static_cast<COLORREF>(GetPrivateProfileIntW(L"Appearance", L"CustomTextColor", RGB(240, 242, 245), ini.c_str()));
+    s.colorTheme      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"ColorTheme", 0, ini.c_str())), 0, 3);
+    s.barHeight       = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"BarHeight", 36, ini.c_str())), 28, 64);
+    s.barOpacity      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"BarOpacity", 245, ini.c_str())), 140, 255);
+    s.cornerRadius    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"CornerRadius", 4, ini.c_str())), 0, 12);
+    s.segmentGap      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"SegmentGap", 2, ini.c_str())), 0, 8);
+    s.showBorder      = GetPrivateProfileIntW(L"Appearance", L"ShowBorder", 1, ini.c_str()) != 0;
+    s.labelWidthMode  = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"LabelWidthMode", 0, ini.c_str())), 0, 1);
+    s.labelMaxWidth   = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"LabelMaxWidth", 420, ini.c_str())), 140, 700);
+
+    s.bottomDockMode  = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Docking", L"BottomDockMode", 0, ini.c_str())), 0, 1);
 
     s.showSelectedFileInfo   = GetPrivateProfileIntW(L"FileProps", L"ShowSelectedFileInfo", 1, ini.c_str()) != 0;
     s.showSelectedFolderInfo = GetPrivateProfileIntW(L"FileProps", L"ShowSelectedFolderInfo", 0, ini.c_str()) != 0;
-    s.propShowSize           = GetPrivateProfileIntW(L"FileProps", L"PropShowSize", 1, ini.c_str()) != 0;
-    s.propShowType           = GetPrivateProfileIntW(L"FileProps", L"PropShowType", 1, ini.c_str()) != 0;
-    s.propShowModified       = GetPrivateProfileIntW(L"FileProps", L"PropShowModified", 1, ini.c_str()) != 0;
-    s.propShowCreated        = GetPrivateProfileIntW(L"FileProps", L"PropShowCreated", 0, ini.c_str()) != 0;
-    s.propShowAttrs          = GetPrivateProfileIntW(L"FileProps", L"PropShowAttrs", 1, ini.c_str()) != 0;
-    s.propShowPath           = GetPrivateProfileIntW(L"FileProps", L"PropShowPath", 0, ini.c_str()) != 0;
+    s.propEnabled[PROP_SIZE]     = GetPrivateProfileIntW(L"FileProps", L"PropShowSize", 1, ini.c_str()) != 0;
+    s.propEnabled[PROP_TYPE]     = GetPrivateProfileIntW(L"FileProps", L"PropShowType", 1, ini.c_str()) != 0;
+    s.propEnabled[PROP_MODIFIED] = GetPrivateProfileIntW(L"FileProps", L"PropShowModified", 1, ini.c_str()) != 0;
+    s.propEnabled[PROP_CREATED]  = GetPrivateProfileIntW(L"FileProps", L"PropShowCreated", 0, ini.c_str()) != 0;
+    s.propEnabled[PROP_ATTRS]    = GetPrivateProfileIntW(L"FileProps", L"PropShowAttrs", 1, ini.c_str()) != 0;
+    s.propEnabled[PROP_PATH]     = GetPrivateProfileIntW(L"FileProps", L"PropShowPath", 0, ini.c_str()) != 0;
+    s.propOrder = ParsePropOrder(ReadIniStr(L"FileProps", L"PropOrder", L"0,1,2,4,3,5", ini));
 
-    s.iconPathActive         = ReadIniStr(L"Icons", L"Active", L"", ini);
-    s.iconPathScanning       = ReadIniStr(L"Icons", L"Scanning", L"", ini);
-    s.iconPathIdle           = ReadIniStr(L"Icons", L"Idle", L"", ini);
-    s.iconPathFileProp       = ReadIniStr(L"Icons", L"FileProp", L"", ini);
-    s.iconPathError          = ReadIniStr(L"Icons", L"Error", L"", ini);
+    s.iconPathAppWindow = ReadIniStr(L"Icons", L"AppWindow", L"", ini);
+    s.iconPathActive    = ReadIniStr(L"Icons", L"Active", L"", ini);
+    s.iconPathScanning  = ReadIniStr(L"Icons", L"Scanning", L"", ini);
+    s.iconPathIdle      = ReadIniStr(L"Icons", L"Idle", L"", ini);
+    s.iconPathFileProp  = ReadIniStr(L"Icons", L"FileProp", L"", ini);
+    s.iconPathError     = ReadIniStr(L"Icons", L"Error", L"", ini);
     return s;
 }
 
@@ -225,29 +300,36 @@ void SaveUserSettings(const UserSettings& s) {
     std::wstring ini = GetIniPath();
     WritePrivateProfileStringW(L"General", L"CustomIdleTitle", s.customIdleTitle.c_str(), ini.c_str());
 
-    WritePrivateProfileStringW(L"Appearance", L"FontName", s.fontName.c_str(), ini.c_str());
-    WritePrivateProfileStringW(L"Appearance", L"FontSize", std::to_wstring(s.fontSize).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Font", L"FontNameCN", s.fontNameCN.c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Font", L"FontNameEN", s.fontNameEN.c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Font", L"FontSize", std::to_wstring(s.fontSize).c_str(), ini.c_str());
+
+    WritePrivateProfileStringW(L"Appearance", L"BarStyle", std::to_wstring(s.barStyle).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Appearance", L"BarBgMode", std::to_wstring(s.barBgMode).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Appearance", L"CustomBgColor", std::to_wstring(static_cast<unsigned long>(s.customBgColor)).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Appearance", L"CustomTextColor", std::to_wstring(static_cast<unsigned long>(s.customTextColor)).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Appearance", L"ColorTheme", std::to_wstring(s.colorTheme).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Appearance", L"BarHeight", std::to_wstring(s.barHeight).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Appearance", L"BarOpacity", std::to_wstring(s.barOpacity).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Appearance", L"CornerRadius", std::to_wstring(s.cornerRadius).c_str(), ini.c_str());
-    WritePrivateProfileStringW(L"Appearance", L"ColorTheme", std::to_wstring(s.colorTheme).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Appearance", L"SegmentGap", std::to_wstring(s.segmentGap).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Appearance", L"ShowBorder", s.showBorder ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Appearance", L"LabelWidthMode", std::to_wstring(s.labelWidthMode).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Appearance", L"LabelMaxWidth", std::to_wstring(s.labelMaxWidth).c_str(), ini.c_str());
 
-    WritePrivateProfileStringW(L"Docking", L"DockPosition", std::to_wstring(s.dockPosition).c_str(), ini.c_str());
-    WritePrivateProfileStringW(L"Docking", L"DockOverlap", std::to_wstring(s.dockOverlap).c_str(), ini.c_str());
-    WritePrivateProfileStringW(L"Docking", L"MaximizedBehavior", std::to_wstring(s.maximizedBehavior).c_str(), ini.c_str());
-    WritePrivateProfileStringW(L"Docking", L"DockOffsetY", std::to_wstring(s.dockOffsetY).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Docking", L"BottomDockMode", std::to_wstring(s.bottomDockMode).c_str(), ini.c_str());
 
     WritePrivateProfileStringW(L"FileProps", L"ShowSelectedFileInfo", s.showSelectedFileInfo ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"FileProps", L"ShowSelectedFolderInfo", s.showSelectedFolderInfo ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"FileProps", L"PropShowSize", s.propShowSize ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"FileProps", L"PropShowType", s.propShowType ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"FileProps", L"PropShowModified", s.propShowModified ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"FileProps", L"PropShowCreated", s.propShowCreated ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"FileProps", L"PropShowAttrs", s.propShowAttrs ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"FileProps", L"PropShowPath", s.propShowPath ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"FileProps", L"PropShowSize", s.propEnabled[PROP_SIZE] ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"FileProps", L"PropShowType", s.propEnabled[PROP_TYPE] ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"FileProps", L"PropShowModified", s.propEnabled[PROP_MODIFIED] ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"FileProps", L"PropShowCreated", s.propEnabled[PROP_CREATED] ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"FileProps", L"PropShowAttrs", s.propEnabled[PROP_ATTRS] ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"FileProps", L"PropShowPath", s.propEnabled[PROP_PATH] ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"FileProps", L"PropOrder", SerializePropOrder(s.propOrder).c_str(), ini.c_str());
 
+    WritePrivateProfileStringW(L"Icons", L"AppWindow", s.iconPathAppWindow.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Icons", L"Active", s.iconPathActive.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Icons", L"Scanning", s.iconPathScanning.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Icons", L"Idle", s.iconPathIdle.c_str(), ini.c_str());
@@ -256,10 +338,10 @@ void SaveUserSettings(const UserSettings& s) {
 }
 
 // ----------------------------------------------------------------------------
-// 自定义状态图标缓存管理器（支持 .ico / .png / .bmp，自动回退内置矢量图标）
+// 自定义程序窗口图标 & 5 种状态托盘图标管理器
 // ----------------------------------------------------------------------------
 struct StateIconSlot {
-    HICON                            trayIcon = nullptr;
+    HICON                            hIcon    = nullptr;
     bool                             ownsIcon = false;
     std::shared_ptr<Gdiplus::Bitmap> barBitmap;
 };
@@ -268,29 +350,30 @@ class StateIconManager {
 public:
     void Reload(const UserSettings& s) {
         Clear();
+        LoadSlot(appWindowSlot_, s.iconPathAppWindow);
         const std::wstring paths[5] = {
             s.iconPathActive, s.iconPathScanning, s.iconPathIdle, s.iconPathFileProp, s.iconPathError
         };
         for (int i = 0; i < 5; ++i) {
-            LoadSlot(i, paths[i]);
+            LoadSlot(stateSlots_[i], paths[i]);
         }
     }
 
     void Clear() {
-        for (auto& slot : slots_) {
-            if (slot.trayIcon && slot.ownsIcon) {
-                DestroyIcon(slot.trayIcon);
-            }
-            slot.trayIcon = nullptr;
-            slot.ownsIcon = false;
-            slot.barBitmap.reset();
-        }
+        ClearSlot(appWindowSlot_);
+        for (auto& slot : stateSlots_) ClearSlot(slot);
+    }
+
+    HICON GetAppWindowIcon() const {
+        if (appWindowSlot_.hIcon) return appWindowSlot_.hIcon;
+        if (stateSlots_[0].hIcon) return stateSlots_[0].hIcon;
+        return LoadIconW(nullptr, IDI_APPLICATION);
     }
 
     HICON GetTrayIcon(AppVisualState st) const {
         int idx = std::clamp(static_cast<int>(st), 0, 4);
-        if (slots_[idx].trayIcon) return slots_[idx].trayIcon;
-        // 内置托盘默认图标回退
+        if (stateSlots_[idx].hIcon) return stateSlots_[idx].hIcon;
+        if (appWindowSlot_.hIcon && st != AppVisualState::Error) return appWindowSlot_.hIcon;
         switch (st) {
             case AppVisualState::Error:    return LoadIconW(nullptr, IDI_ERROR);
             case AppVisualState::Scanning: return LoadIconW(nullptr, IDI_INFORMATION);
@@ -300,39 +383,45 @@ public:
 
     std::shared_ptr<Gdiplus::Bitmap> GetBarBitmap(AppVisualState st) const {
         int idx = std::clamp(static_cast<int>(st), 0, 4);
-        return slots_[idx].barBitmap;
+        return stateSlots_[idx].barBitmap;
     }
 
 private:
-    void LoadSlot(int idx, const std::wstring& path) {
+    static void ClearSlot(StateIconSlot& slot) {
+        if (slot.hIcon && slot.ownsIcon) DestroyIcon(slot.hIcon);
+        slot.hIcon = nullptr;
+        slot.ownsIcon = false;
+        slot.barBitmap.reset();
+    }
+
+    static void LoadSlot(StateIconSlot& slot, const std::wstring& path) {
         if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
 
-        // 1. 尝试直接加载 .ico 作为 HICON
         HICON hIco = static_cast<HICON>(LoadImageW(
             nullptr, path.c_str(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE));
         if (hIco) {
-            slots_[idx].trayIcon = hIco;
-            slots_[idx].ownsIcon = true;
+            slot.hIcon = hIco;
+            slot.ownsIcon = true;
             std::shared_ptr<Gdiplus::Bitmap> bmp(Gdiplus::Bitmap::FromHICON(hIco));
             if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
-                slots_[idx].barBitmap = std::move(bmp);
+                slot.barBitmap = std::move(bmp);
             }
             return;
         }
 
-        // 2. 尝试通过 GDI+ 加载 .png / .bmp / .jpg
         std::shared_ptr<Gdiplus::Bitmap> bmp(Gdiplus::Bitmap::FromFile(path.c_str()));
         if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
-            slots_[idx].barBitmap = bmp;
+            slot.barBitmap = bmp;
             HICON hFromBmp = nullptr;
             if (bmp->GetHICON(&hFromBmp) == Gdiplus::Ok && hFromBmp) {
-                slots_[idx].trayIcon = hFromBmp;
-                slots_[idx].ownsIcon = true;
+                slot.hIcon = hFromBmp;
+                slot.ownsIcon = true;
             }
         }
     }
 
-    StateIconSlot slots_[5];
+    StateIconSlot appWindowSlot_;
+    StateIconSlot stateSlots_[5];
 };
 
 // ----------------------------------------------------------------------------
@@ -538,7 +627,6 @@ bool QuerySelectedItemDetails(const std::wstring& itemPath,
     return true;
 }
 
-// 后台线程：精准获取活动标签路径 + 当前选中的单个文件/文件夹属性
 bool GetExplorerTabContext(IShellWindows* pShellWindows,
                            HWND explorerHwnd,
                            HWND activeTabHwnd,
@@ -653,7 +741,7 @@ struct BarSegment {
 struct DirDataSnapshot {
     std::wstring                           currentPath;
     uint64_t                               dirTotalSize = 0;
-    int                                    queryState   = 2; // 0=OK, 1=Scanning, 2=Unsupported/Idle
+    int                                    queryState   = 2;
     std::vector<fsbar::engine::ChildEntry> entries;
     SelectedItemDetails                    selectedItem;
 };
@@ -697,7 +785,12 @@ struct AppState {
     Gdiplus::RectF        leftLabelRect{};
     std::wstring          leftFullTooltip;
     std::wstring          lastTooltipText;
-    int                   hoveredIdx      = -2; // -2=无, -1=左侧标签, >=0=色块索引
+    int                   hoveredIdx      = -2;
+
+    // 设置窗口暂存状态（自定义颜色 + 属性拖拽索引）
+    COLORREF              editBgColor     = RGB(32, 34, 40);
+    COLORREF              editTextColor   = RGB(240, 242, 245);
+    int                   dragPropIndex   = -1;
 
     HWINEVENTHOOK         hookLocation    = nullptr;
     HWINEVENTHOOK         hookForeground  = nullptr;
@@ -709,9 +802,7 @@ static AppState g_app;
 void PushDiagEvent(const std::wstring& msg) {
     if (!g_app.eventLogMutex.try_lock()) return;
     g_app.recentEvents.push_back(L"[" + GetTimestampReadable() + L"] " + msg);
-    if (g_app.recentEvents.size() > 25) {
-        g_app.recentEvents.pop_front();
-    }
+    if (g_app.recentEvents.size() > 25) g_app.recentEvents.pop_front();
     g_app.eventLogMutex.unlock();
 }
 
@@ -720,16 +811,14 @@ void PushDiagEvent(const std::wstring& msg) {
 // ----------------------------------------------------------------------------
 const wchar_t* ExceptionCodeToName(DWORD code) {
     switch (code) {
-        case EXCEPTION_ACCESS_VIOLATION:         return L"ACCESS_VIOLATION (内存访问冲突)";
-        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:    return L"ARRAY_BOUNDS_EXCEEDED";
-        case EXCEPTION_DATATYPE_MISALIGNMENT:    return L"DATATYPE_MISALIGNMENT";
-        case EXCEPTION_FLT_DIVIDE_BY_ZERO:       return L"FLT_DIVIDE_BY_ZERO";
-        case EXCEPTION_ILLEGAL_INSTRUCTION:      return L"ILLEGAL_INSTRUCTION";
-        case EXCEPTION_IN_PAGE_ERROR:            return L"IN_PAGE_ERROR";
-        case EXCEPTION_INT_DIVIDE_BY_ZERO:       return L"INT_DIVIDE_BY_ZERO";
-        case EXCEPTION_STACK_OVERFLOW:           return L"STACK_OVERFLOW (栈溢出)";
-        case 0xE06D7363:                         return L"C++ Unhandled Exception (MSVC)";
-        default:                                 return L"Unknown Exception";
+        case EXCEPTION_ACCESS_VIOLATION:      return L"ACCESS_VIOLATION (内存访问冲突)";
+        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED: return L"ARRAY_BOUNDS_EXCEEDED";
+        case EXCEPTION_FLT_DIVIDE_BY_ZERO:    return L"FLT_DIVIDE_BY_ZERO";
+        case EXCEPTION_ILLEGAL_INSTRUCTION:   return L"ILLEGAL_INSTRUCTION";
+        case EXCEPTION_INT_DIVIDE_BY_ZERO:    return L"INT_DIVIDE_BY_ZERO";
+        case EXCEPTION_STACK_OVERFLOW:        return L"STACK_OVERFLOW (栈溢出)";
+        case 0xE06D7363:                      return L"C++ Unhandled Exception (MSVC)";
+        default:                              return L"Unknown Exception";
     }
 }
 
@@ -802,7 +891,7 @@ std::wstring WriteDiagnosticReport(const wchar_t* kind, DWORD exceptionCode = 0,
     std::wofstream ofs(filePath);
     if (ofs.is_open()) {
         ofs << L"============================================================\n";
-        ofs << L"FolderSizeBar v1.4 详细错误与运行诊断报告\n";
+        ofs << L"FolderSizeBar v1.5 详细错误与运行诊断报告\n";
         ofs << L"============================================================\n";
         ofs << L"报告类型:   " << kind << L"\n";
         ofs << L"生成时间:   " << GetTimestampReadable() << L"\n";
@@ -829,12 +918,10 @@ std::wstring WriteDiagnosticReport(const wchar_t* kind, DWORD exceptionCode = 0,
         ofs << L"查询状态码:          " << curState << L" | 目录统计大小: " << FormatBytes(curTotal) << L"\n\n";
 
         ofs << L"[当前个性化设置]\n";
-        ofs << L"字体: " << cfgSnap.fontName << L" (" << cfgSnap.fontSize << L"pt)"
-            << L" | 高度: " << cfgSnap.barHeight << L"px | 透明度: " << cfgSnap.barOpacity
-            << L" | 吸附位置: " << (cfgSnap.dockPosition == 0 ? L"底部" : L"顶部")
-            << L" | 重叠模式: " << (cfgSnap.dockOverlap == 0 ? L"内嵌重叠" : L"外侧不重叠")
-            << L" | 满屏策略: " << cfgSnap.maximizedBehavior
-            << L" | 垂直偏移: " << cfgSnap.dockOffsetY << L"px\n\n";
+        ofs << L"中文字体: " << cfgSnap.fontNameCN << L" | 英文字体: " << cfgSnap.fontNameEN
+            << L" (" << cfgSnap.fontSize << L"pt) | 样式: " << cfgSnap.barStyle
+            << L" | 底部吸附: " << (cfgSnap.bottomDockMode == 0 ? L"底部内嵌重叠" : L"底部外侧贴靠")
+            << L" | 属性顺序: " << SerializePropOrder(cfgSnap.propOrder) << L"\n\n";
 
         ofs << L"[当前线程调用栈 (Stack Backtrace)]\n";
         void* frames[24] = {};
@@ -844,12 +931,8 @@ std::wstring WriteDiagnosticReport(const wchar_t* kind, DWORD exceptionCode = 0,
         }
         ofs << L"\n[最近运行事件日志]\n";
         if (g_app.eventLogMutex.try_lock()) {
-            for (const auto& ev : g_app.recentEvents) {
-                ofs << L"  " << ev << L"\n";
-            }
+            for (const auto& ev : g_app.recentEvents) ofs << L"  " << ev << L"\n";
             g_app.eventLogMutex.unlock();
-        } else {
-            ofs << L"  (事件日志锁被占用)\n";
         }
         ofs.close();
     }
@@ -860,11 +943,8 @@ LONG WINAPI CrashExceptionHandler(EXCEPTION_POINTERS* ep) {
     g_app.hasRecentError.store(true);
     DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
     void* addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : nullptr;
-
-    // 第一时间立即落盘详细文本报告（毫秒级完成，确保 3 秒内完整产出）
     WriteDiagnosticReport(L"CrashReport", code, addr);
 
-    // 同步尝试动态生成 MiniDump (.dmp)
     HMODULE hDbg = LoadLibraryW(L"dbghelp.dll");
     if (hDbg) {
         using MiniDumpWriteDump_t = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, DWORD, void*, void*, void*);
@@ -878,7 +958,7 @@ LONG WINAPI CrashExceptionHandler(EXCEPTION_POINTERS* ep) {
                     EXCEPTION_POINTERS* ExceptionPointers;
                     BOOL ClientPointers;
                 } mei{ GetCurrentThreadId(), ep, FALSE };
-                pDump(GetCurrentProcess(), GetCurrentProcessId(), hFile, 0 /* MiniDumpNormal */, &mei, nullptr, nullptr);
+                pDump(GetCurrentProcess(), GetCurrentProcessId(), hFile, 0, &mei, nullptr, nullptr);
                 CloseHandle(hFile);
             }
         }
@@ -905,7 +985,6 @@ void AppPureCallHandler() {
     std::abort();
 }
 
-// UI 心跳看门狗：UI 线程连续卡顿超过 3 秒立即自动输出详细 HangReport
 void WatchdogLoop() {
     bool reportedCurrentHang = false;
     while (g_app.running.load()) {
@@ -927,7 +1006,7 @@ void WatchdogLoop() {
 }
 
 // ----------------------------------------------------------------------------
-// 状态计算与托盘图标同步
+// 状态计算、托盘图标与窗口程序图标同步
 // ----------------------------------------------------------------------------
 AppVisualState ComputeCurrentVisualState(const UserSettings& cfg, const DirDataSnapshot& data) {
     if (g_app.hasRecentError.load()) return AppVisualState::Error;
@@ -943,25 +1022,37 @@ AppVisualState ComputeCurrentVisualState(const UserSettings& cfg, const DirDataS
     return AppVisualState::Idle;
 }
 
+void ApplyAppWindowIcons() {
+    HICON hAppIcon = g_app.iconManager.GetAppWindowIcon();
+    if (g_app.hwndBar && IsWindow(g_app.hwndBar)) {
+        SendMessageW(g_app.hwndBar, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hAppIcon));
+        SendMessageW(g_app.hwndBar, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hAppIcon));
+    }
+    if (g_app.hwndSettings && IsWindow(g_app.hwndSettings)) {
+        SendMessageW(g_app.hwndSettings, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hAppIcon));
+        SendMessageW(g_app.hwndSettings, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hAppIcon));
+    }
+}
+
 void RefreshTrayIconForState(AppVisualState st, bool forceUpdate = false) {
     if (!g_app.hwndBar) return;
     if (!forceUpdate && st == g_app.currentVisual) return;
     g_app.currentVisual = st;
     g_app.nid.hIcon = g_app.iconManager.GetTrayIcon(st);
-    const wchar_t* stateTip = L"FolderSizeBar v1.4";
+    const wchar_t* stateTip = L"FolderSizeBar v1.5";
     switch (st) {
-        case AppVisualState::Active:   stateTip = L"FolderSizeBar v1.4 - 空间条活跃"; break;
-        case AppVisualState::Scanning: stateTip = L"FolderSizeBar v1.4 - 正在扫描索引"; break;
-        case AppVisualState::Idle:     stateTip = L"FolderSizeBar v1.4 - 空闲"; break;
-        case AppVisualState::FileProp: stateTip = L"FolderSizeBar v1.4 - 属性模式"; break;
-        case AppVisualState::Error:    stateTip = L"FolderSizeBar v1.4 - 已生成诊断日志"; break;
+        case AppVisualState::Active:   stateTip = L"FolderSizeBar v1.5 - 空间条活跃"; break;
+        case AppVisualState::Scanning: stateTip = L"FolderSizeBar v1.5 - 正在扫描索引"; break;
+        case AppVisualState::Idle:     stateTip = L"FolderSizeBar v1.5 - 空闲"; break;
+        case AppVisualState::FileProp: stateTip = L"FolderSizeBar v1.5 - 属性模式"; break;
+        case AppVisualState::Error:    stateTip = L"FolderSizeBar v1.5 - 已生成诊断日志"; break;
     }
     wcscpy_s(g_app.nid.szTip, stateTip);
     Shell_NotifyIconW(NIM_MODIFY, &g_app.nid);
 }
 
 // ----------------------------------------------------------------------------
-// UI 线程：零延迟同步、自定义吸附位置/重叠与实时缩放重绘
+// UI 线程：精简底部吸附（底部内嵌重叠 / 底部外侧贴靠）+ 实时缩放重绘
 // ----------------------------------------------------------------------------
 void HideBarImmediate() {
     if (g_app.barVisible && g_app.hwndBar) {
@@ -990,12 +1081,13 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
         return;
     }
 
-    UserSettings cfg{};
+    int barH = 36;
+    int dockMode = 0;
     {
         std::shared_lock lock(g_app.settingsMutex);
-        cfg = g_app.settings;
+        barH     = g_app.settings.barHeight;
+        dockMode = g_app.settings.bottomDockMode;
     }
-    int barH = cfg.barHeight;
 
     RECT expRc{};
     if (FAILED(DwmGetWindowAttribute(explorerHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &expRc, sizeof(expRc)))) {
@@ -1012,7 +1104,6 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
     bool isMax = IsZoomed(explorerHwnd) != FALSE;
     RECT refRc = expRc;
     if (isMax) {
-        // 最大化窗口有时略超出工作区边框，裁剪至工作区避免越界
         refRc.left   = std::max(expRc.left, workRc.left);
         refRc.right  = std::min(expRc.right, workRc.right);
         refRc.top    = std::max(expRc.top, workRc.top);
@@ -1021,28 +1112,12 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
 
     int barW = std::max(280, static_cast<int>(refRc.right - refRc.left) - 2);
     int left = refRc.left + 1;
-    int top  = 0;
+    // 0 = 窗口底部内嵌重叠, 1 = 窗口底部外侧贴靠
+    int top = (dockMode == 0) ? (refRc.bottom - barH - 1) : (refRc.bottom + 1);
 
-    bool insideOverlap = (cfg.dockOverlap == 0);
-    if (isMax && cfg.maximizedBehavior == 1) {
-        insideOverlap = true;
-    }
-
-    if (isMax && cfg.maximizedBehavior == 2) {
-        top = (cfg.dockPosition == 0) ? (workRc.bottom - barH) : workRc.top;
-    } else if (cfg.dockPosition == 0) {
-        // 底部吸附
-        top = insideOverlap ? (refRc.bottom - barH - 1) : (refRc.bottom + 1);
-    } else {
-        // 顶部吸附
-        top = insideOverlap ? (refRc.top + 1) : (refRc.top - barH - 1);
-    }
-
-    top += cfg.dockOffsetY;
-
-    // 防止在满屏或贴边状态下跑出屏幕工作区外导致看不见
-    if (top < workRc.top) top = workRc.top;
+    // 若外侧贴靠导致超出屏幕工作区底部（例如窗口最大化或贴近任务栏），自动贴靠工作区底边防遮挡
     if (top + barH > workRc.bottom) top = std::max(workRc.top, workRc.bottom - barH);
+    if (top < workRc.top) top = workRc.top;
 
     RECT newRc{ left, top, left + barW, top + barH };
     int oldW = g_app.lastBarRect.right - g_app.lastBarRect.left;
@@ -1173,7 +1248,6 @@ void BackgroundDataLoop() {
         SelectedItemDetails selItem{};
         bool hasPath = GetExplorerTabContext(pShellWindows, expHwnd, tabHwnd, wantFile, wantFolder, path, selItem);
 
-        // 若选中了文件夹并启用了文件夹属性模式，利用 MFT 引擎补充实时总大小
         if (selItem.valid && selItem.isDirectory) {
             uint64_t dirSz = 0;
             std::vector<fsbar::engine::ChildEntry> dummy;
@@ -1222,7 +1296,102 @@ void BackgroundDataLoop() {
 }
 
 // ----------------------------------------------------------------------------
-// 主题配色、圆角与状态图标绘制辅助
+// 中英文分字体测量与绘制引擎
+// ----------------------------------------------------------------------------
+std::unique_ptr<Gdiplus::FontFamily> CreateFontFamilySafe(const std::wstring& name, const wchar_t* fallback) {
+    auto ff = std::make_unique<Gdiplus::FontFamily>(name.c_str());
+    if (ff->GetLastStatus() == Gdiplus::Ok) return ff;
+    ff = std::make_unique<Gdiplus::FontFamily>(fallback);
+    if (ff->GetLastStatus() == Gdiplus::Ok) return ff;
+    return std::unique_ptr<Gdiplus::FontFamily>(Gdiplus::FontFamily::GenericSansSerif()->Clone());
+}
+
+struct TextRun {
+    bool         isAscii;
+    std::wstring text;
+};
+
+std::vector<TextRun> SplitCnEnRuns(const std::wstring& text) {
+    std::vector<TextRun> runs;
+    for (wchar_t ch : text) {
+        bool ascii = (ch < 0x0080);
+        if (runs.empty() || runs.back().isAscii != ascii) {
+            runs.push_back({ ascii, std::wstring(1, ch) });
+        } else {
+            runs.back().text.push_back(ch);
+        }
+    }
+    return runs;
+}
+
+Gdiplus::SizeF MeasureMixedFont(Gdiplus::Graphics& g,
+                                const std::wstring& text,
+                                const Gdiplus::Font& fontCN,
+                                const Gdiplus::Font& fontEN) {
+    if (text.empty()) return Gdiplus::SizeF(0.0f, 0.0f);
+    Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
+    sf.SetFormatFlags(sf.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces | Gdiplus::StringFormatFlagsNoWrap);
+
+    float totalW = 0.0f;
+    float maxH = 0.0f;
+    auto runs = SplitCnEnRuns(text);
+    for (const auto& run : runs) {
+        const Gdiplus::Font& f = run.isAscii ? fontEN : fontCN;
+        Gdiplus::RectF box{};
+        g.MeasureString(run.text.c_str(), -1, &f, Gdiplus::PointF(0, 0), &sf, &box);
+        totalW += box.Width;
+        maxH = std::max(maxH, box.Height);
+    }
+    return Gdiplus::SizeF(totalW, maxH);
+}
+
+void DrawMixedFontString(Gdiplus::Graphics& g,
+                         const std::wstring& text,
+                         const Gdiplus::Font& fontCN,
+                         const Gdiplus::Font& fontEN,
+                         const Gdiplus::RectF& rect,
+                         const Gdiplus::Brush& brush,
+                         bool centerAlign = false) {
+    if (text.empty() || rect.Width <= 4.0f) return;
+
+    Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
+    sf.SetFormatFlags(sf.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces | Gdiplus::StringFormatFlagsNoWrap);
+
+    Gdiplus::SizeF fullSz = MeasureMixedFont(g, text, fontCN, fontEN);
+    std::wstring drawText = text;
+    if (fullSz.Width > rect.Width) {
+        Gdiplus::RectF ellBox{};
+        g.MeasureString(L"...", -1, &fontEN, Gdiplus::PointF(0, 0), &sf, &ellBox);
+        float budget = std::max(0.0f, rect.Width - ellBox.Width);
+        std::wstring clipped;
+        float accW = 0.0f;
+        for (wchar_t ch : text) {
+            wchar_t one[2] = { ch, 0 };
+            const Gdiplus::Font& f = (ch < 0x0080) ? fontEN : fontCN;
+            Gdiplus::RectF cb{};
+            g.MeasureString(one, 1, &f, Gdiplus::PointF(0, 0), &sf, &cb);
+            if (accW + cb.Width > budget) break;
+            accW += cb.Width;
+            clipped.push_back(ch);
+        }
+        drawText = clipped + L"...";
+        fullSz = MeasureMixedFont(g, drawText, fontCN, fontEN);
+    }
+
+    float curX = centerAlign ? (rect.X + std::max(0.0f, (rect.Width - fullSz.Width) * 0.5f)) : rect.X;
+    auto runs = SplitCnEnRuns(drawText);
+    for (const auto& run : runs) {
+        const Gdiplus::Font& f = run.isAscii ? fontEN : fontCN;
+        Gdiplus::RectF box{};
+        g.MeasureString(run.text.c_str(), -1, &f, Gdiplus::PointF(0, 0), &sf, &box);
+        float y = rect.Y + (rect.Height - box.Height) * 0.5f;
+        g.DrawString(run.text.c_str(), -1, &f, Gdiplus::PointF(curX, y), &sf, &brush);
+        curX += box.Width;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 主题配色、圆角与 4 种空间条样式绘制
 // ----------------------------------------------------------------------------
 const Gdiplus::Color* GetThemePalette(int themeIdx, bool isDark) {
     static const Gdiplus::Color kDefaultDark[6] = {
@@ -1252,19 +1421,60 @@ const Gdiplus::Color* GetThemePalette(int themeIdx, bool isDark) {
     return isDark ? kDefaultDark : kDefaultLight;
 }
 
-void FillRoundedRect(Gdiplus::Graphics& g, const Gdiplus::RectF& rc, float radius, const Gdiplus::Brush& brush) {
-    if (radius <= 0.5f || rc.Width < radius * 2.0f || rc.Height < radius * 2.0f) {
-        g.FillRectangle(&brush, rc);
+void BuildRoundedPath(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rc, float radius) {
+    float r = std::min({ radius, rc.Width * 0.5f, rc.Height * 0.5f });
+    if (r <= 0.5f) {
+        path.AddRectangle(rc);
         return;
     }
-    float d = radius * 2.0f;
-    Gdiplus::GraphicsPath path;
+    float d = r * 2.0f;
     path.AddArc(rc.X, rc.Y, d, d, 180, 90);
     path.AddArc(rc.X + rc.Width - d, rc.Y, d, d, 270, 90);
     path.AddArc(rc.X + rc.Width - d, rc.Y + rc.Height - d, d, d, 0, 90);
     path.AddArc(rc.X, rc.Y + rc.Height - d, d, d, 90, 90);
     path.CloseFigure();
-    g.FillPath(&brush, &path);
+}
+
+void DrawStyledSegment(Gdiplus::Graphics& g,
+                       const Gdiplus::RectF& rc,
+                       const Gdiplus::Color& col,
+                       int barStyle,
+                       float cornerRadius) {
+    float effRadius = (barStyle == 2) ? (rc.Height * 0.5f) : cornerRadius;
+    Gdiplus::GraphicsPath path;
+    BuildRoundedPath(path, rc, effRadius);
+
+    if (barStyle == 1) {
+        // 立体渐变样式
+        Gdiplus::Color topCol(
+            col.GetA(),
+            static_cast<BYTE>(std::min(255, col.GetR() + 34)),
+            static_cast<BYTE>(std::min(255, col.GetG() + 34)),
+            static_cast<BYTE>(std::min(255, col.GetB() + 34))
+        );
+        Gdiplus::Color botCol(
+            col.GetA(),
+            static_cast<BYTE>(std::max(0, col.GetR() - 24)),
+            static_cast<BYTE>(std::max(0, col.GetG() - 24)),
+            static_cast<BYTE>(std::max(0, col.GetB() - 24))
+        );
+        Gdiplus::LinearGradientBrush grad(
+            Gdiplus::PointF(rc.X, rc.Y),
+            Gdiplus::PointF(rc.X, rc.Y + rc.Height),
+            topCol, botCol
+        );
+        g.FillPath(&grad, &path);
+    } else if (barStyle == 3) {
+        // 极简线框样式（半透明淡底 + 清晰彩框）
+        Gdiplus::SolidBrush fillBr(Gdiplus::Color(48, col.GetR(), col.GetG(), col.GetB()));
+        Gdiplus::Pen outlinePen(col, 1.5f);
+        g.FillPath(&fillBr, &path);
+        g.DrawPath(&outlinePen, &path);
+    } else {
+        // 0=扁平现代 或 2=胶囊分段
+        Gdiplus::SolidBrush br(col);
+        g.FillPath(&br, &path);
+    }
 }
 
 void DrawStateIcon(Gdiplus::Graphics& g, AppVisualState st, const Gdiplus::RectF& rc) {
@@ -1275,7 +1485,6 @@ void DrawStateIcon(Gdiplus::Graphics& g, AppVisualState st, const Gdiplus::RectF
         return;
     }
 
-    // 内置不同状态矢量图标
     Gdiplus::Color col;
     switch (st) {
         case AppVisualState::Active:   col = Gdiplus::Color(255, 45, 164, 78);  break;
@@ -1287,7 +1496,6 @@ void DrawStateIcon(Gdiplus::Graphics& g, AppVisualState st, const Gdiplus::RectF
     Gdiplus::SolidBrush br(col);
     g.FillEllipse(&br, rc);
 
-    // 图标内部白色符号区分状态
     Gdiplus::Pen whitePen(Gdiplus::Color(255, 255, 255, 255), 1.6f);
     float cx = rc.X + rc.Width * 0.5f;
     float cy = rc.Y + rc.Height * 0.5f;
@@ -1348,52 +1556,61 @@ void PaintBar(HWND hwnd) {
     HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
     HGDIOBJ oldBmp = SelectObject(memDc, bmp);
 
-    bool isDark = IsSystemDarkMode();
+    bool sysDark = IsSystemDarkMode();
+    bool isDark = (cfg.barBgMode == 0) ? sysDark : (cfg.barBgMode == 2);
+
+    Gdiplus::Color bgColor, borderColor, textColor, subTextCol;
+    if (cfg.barBgMode == 3) {
+        bgColor     = Gdiplus::Color(255, GetRValue(cfg.customBgColor), GetGValue(cfg.customBgColor), GetBValue(cfg.customBgColor));
+        textColor   = Gdiplus::Color(255, GetRValue(cfg.customTextColor), GetGValue(cfg.customTextColor), GetBValue(cfg.customTextColor));
+        subTextCol  = Gdiplus::Color(190, textColor.GetR(), textColor.GetG(), textColor.GetB());
+        borderColor = Gdiplus::Color(90,  textColor.GetR(), textColor.GetG(), textColor.GetB());
+        // 根据背景亮度判断深浅色（用于配色主题微调）
+        int luma = (bgColor.GetR() * 299 + bgColor.GetG() * 587 + bgColor.GetB() * 114) / 1000;
+        isDark = (luma < 128);
+    } else {
+        bgColor     = isDark ? Gdiplus::Color(255, 32, 32, 32)    : Gdiplus::Color(255, 243, 243, 243);
+        borderColor = isDark ? Gdiplus::Color(255, 58, 58, 58)    : Gdiplus::Color(255, 218, 218, 218);
+        textColor   = isDark ? Gdiplus::Color(255, 238, 238, 238) : Gdiplus::Color(255, 30, 30, 30);
+        subTextCol  = isDark ? Gdiplus::Color(255, 180, 185, 195) : Gdiplus::Color(255, 90, 95, 105);
+    }
+
     Gdiplus::Graphics g(memDc);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-    Gdiplus::Color bgColor     = isDark ? Gdiplus::Color(255, 32, 32, 32)    : Gdiplus::Color(255, 243, 243, 243);
-    Gdiplus::Color borderColor = isDark ? Gdiplus::Color(255, 58, 58, 58)    : Gdiplus::Color(255, 218, 218, 218);
-    Gdiplus::Color textColor   = isDark ? Gdiplus::Color(255, 238, 238, 238) : Gdiplus::Color(255, 30, 30, 30);
-    Gdiplus::Color subTextCol  = isDark ? Gdiplus::Color(255, 180, 185, 195) : Gdiplus::Color(255, 90, 95, 105);
-
     g.Clear(bgColor);
-    Gdiplus::Pen borderPen(borderColor, 1.0f);
-    g.DrawLine(&borderPen, 0, 0, w, 0);
-
-    // 创建自定义字体（若系统无该字体自动回退到 Microsoft YaHei UI）
-    std::unique_ptr<Gdiplus::FontFamily> fontFamily = std::make_unique<Gdiplus::FontFamily>(cfg.fontName.c_str());
-    if (fontFamily->GetLastStatus() != Gdiplus::Ok) {
-        fontFamily = std::make_unique<Gdiplus::FontFamily>(L"Microsoft YaHei UI");
-    }
-    if (fontFamily->GetLastStatus() != Gdiplus::Ok) {
-        fontFamily.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
+    if (cfg.showBorder) {
+        Gdiplus::Pen borderPen(borderColor, 1.0f);
+        g.DrawRectangle(&borderPen, 0.0f, 0.0f, static_cast<float>(w - 1), static_cast<float>(h - 1));
     }
 
+    // 分别构建中文与英文字体
+    auto ffCN = CreateFontFamilySafe(cfg.fontNameCN, L"Microsoft YaHei UI");
+    auto ffEN = CreateFontFamilySafe(cfg.fontNameEN, L"Segoe UI");
     float titlePt = static_cast<float>(cfg.fontSize);
     float segPt   = std::max(7.0f, titlePt - 0.5f);
-    Gdiplus::Font titleFont(fontFamily.get(), titlePt, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
-    Gdiplus::Font segFont(fontFamily.get(), segPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+
+    Gdiplus::Font titleFontCN(ffCN.get(), titlePt, Gdiplus::FontStyleBold,    Gdiplus::UnitPoint);
+    Gdiplus::Font titleFontEN(ffEN.get(), titlePt, Gdiplus::FontStyleBold,    Gdiplus::UnitPoint);
+    Gdiplus::Font segFontCN(ffCN.get(),   segPt,   Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+    Gdiplus::Font segFontEN(ffEN.get(),   segPt,   Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+
     Gdiplus::SolidBrush textBrush(textColor);
     Gdiplus::SolidBrush subBrush(subTextCol);
     Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 255, 255, 255));
-
-    Gdiplus::StringFormat sf;
-    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-    sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    Gdiplus::SolidBrush segTextBrush(cfg.barStyle == 3 ? textColor : Gdiplus::Color(255, 255, 255, 255));
 
     g_app.segments.clear();
 
-    // 左侧状态图标区域（随高度自适应）
+    // 左侧状态图标
     float iconSize = std::clamp(static_cast<float>(h) - 14.0f, 14.0f, 24.0f);
     Gdiplus::RectF iconRc(10.0f, (static_cast<float>(h) - iconSize) * 0.5f, iconSize, iconSize);
     DrawStateIcon(g, visState, iconRc);
     float contentStartX = iconRc.GetRight() + 8.0f;
 
     // ------------------------------------------------------------------------
-    // 模式 A：选中文件或文件夹 -> 自定义属性详情模式（徽章与文字栏均随字体自适应）
+    // 模式 A：选中文件或文件夹 -> 按用户拖拽顺序渲染属性信息
     // ------------------------------------------------------------------------
     bool usePropMode = data.selectedItem.valid &&
                        ((!data.selectedItem.isDirectory && cfg.showSelectedFileInfo) ||
@@ -1402,45 +1619,54 @@ void PaintBar(HWND hwnd) {
         const auto& item = data.selectedItem;
         std::wstring badgeText = item.isDirectory ? L"目录属性" : L"文件属性";
 
-        Gdiplus::RectF badgeMeasured{};
-        g.MeasureString(badgeText.c_str(), -1, &segFont, Gdiplus::PointF(0, 0), &sf, &badgeMeasured);
-        float badgeW = std::clamp(badgeMeasured.Width + 16.0f, 52.0f, 160.0f);
-        float badgeH = std::clamp(badgeMeasured.Height + 6.0f, 18.0f, static_cast<float>(std::max(18, h - 8)));
+        Gdiplus::SizeF badgeSz = MeasureMixedFont(g, badgeText, segFontCN, segFontEN);
+        float badgeW = std::clamp(badgeSz.Width + 16.0f, 52.0f, 160.0f);
+        float badgeH = std::clamp(badgeSz.Height + 6.0f, 18.0f, static_cast<float>(std::max(18, h - 8)));
         Gdiplus::RectF badgeRc(contentStartX, (static_cast<float>(h) - badgeH) * 0.5f, badgeW, badgeH);
 
-        Gdiplus::SolidBrush badgeBrush(item.isDirectory
+        Gdiplus::Color badgeCol = item.isDirectory
             ? (isDark ? Gdiplus::Color(235, 62, 180, 137) : Gdiplus::Color(235, 16, 137, 62))
-            : (isDark ? Gdiplus::Color(235, 56, 152, 236) : Gdiplus::Color(235, 0, 120, 212)));
-        FillRoundedRect(g, badgeRc, static_cast<float>(cfg.cornerRadius), badgeBrush);
-
-        Gdiplus::StringFormat sfCenter;
-        sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        g.DrawString(badgeText.c_str(), -1, &segFont, badgeRc, &sfCenter, &whiteBrush);
+            : (isDark ? Gdiplus::Color(235, 56, 152, 236) : Gdiplus::Color(235, 0, 120, 212));
+        DrawStyledSegment(g, badgeRc, badgeCol, cfg.barStyle == 3 ? 0 : cfg.barStyle, static_cast<float>(cfg.cornerRadius));
+        DrawMixedFontString(g, badgeText, segFontCN, segFontEN, badgeRc, whiteBrush, true);
 
         std::wostringstream info;
         info << item.itemName;
-        if (cfg.propShowSize) {
-            if (item.sizeKnown) {
-                info << L"  |  大小: " << FormatBytes(item.itemSize);
-                if (!item.isDirectory) info << L" (" << item.itemSize << L" B)";
-            } else {
-                info << L"  |  大小: (非NTFS或索引中)";
+        for (int propId : cfg.propOrder) {
+            if (propId < 0 || propId >= kPropCount || !cfg.propEnabled[static_cast<size_t>(propId)]) continue;
+            switch (propId) {
+                case PROP_SIZE:
+                    if (item.sizeKnown) {
+                        info << L"  |  大小: " << FormatBytes(item.itemSize);
+                        if (!item.isDirectory) info << L" (" << item.itemSize << L" B)";
+                    } else {
+                        info << L"  |  大小: (索引中/非NTFS)";
+                    }
+                    break;
+                case PROP_TYPE:
+                    info << L"  |  类型: " << item.typeName;
+                    break;
+                case PROP_MODIFIED:
+                    info << L"  |  修改: " << item.modifiedTime;
+                    break;
+                case PROP_CREATED:
+                    info << L"  |  创建: " << item.createdTime;
+                    break;
+                case PROP_ATTRS:
+                    info << L"  |  属性: " << item.attrFlags;
+                    break;
+                case PROP_PATH:
+                    info << L"  |  路径: " << item.fullPath;
+                    break;
             }
         }
-        if (cfg.propShowType)     info << L"  |  类型: " << item.typeName;
-        if (cfg.propShowModified) info << L"  |  修改: " << item.modifiedTime;
-        if (cfg.propShowCreated)  info << L"  |  创建: " << item.createdTime;
-        if (cfg.propShowAttrs)    info << L"  |  属性: " << item.attrFlags;
-        if (cfg.propShowPath)     info << L"  |  路径: " << item.fullPath;
 
         std::wstring infoStr = info.str();
         float textX = badgeRc.GetRight() + 8.0f;
         float textW = std::max(80.0f, static_cast<float>(w) - textX - 10.0f);
         g_app.leftLabelRect = Gdiplus::RectF(textX, 0.0f, textW, static_cast<float>(h));
         g_app.leftFullTooltip = item.fullPath + L"\n" + infoStr;
-        g.DrawString(infoStr.c_str(), -1, &titleFont, g_app.leftLabelRect, &sf, &textBrush);
+        DrawMixedFontString(g, infoStr, titleFontCN, titleFontEN, g_app.leftLabelRect, textBrush, false);
 
         BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
         SelectObject(memDc, oldBmp);
@@ -1472,34 +1698,30 @@ void PaintBar(HWND hwnd) {
         g_app.leftFullTooltip = leftLabel;
     }
 
-    // 左侧文字栏宽度：支持「随字体内容自适应伸缩」或「用户固定宽度」
-    Gdiplus::RectF measured{};
-    g.MeasureString(leftLabel.c_str(), -1, &titleFont, Gdiplus::PointF(0, 0), &sf, &measured);
+    Gdiplus::SizeF measured = MeasureMixedFont(g, leftLabel, titleFontCN, titleFontEN);
     float availTotalW = std::max(120.0f, static_cast<float>(w) - contentStartX - 10.0f);
     float labelW = availTotalW;
     if (data.queryState == 0) {
         float userCap = static_cast<float>(cfg.labelMaxWidth);
         float hardCap = std::min(userCap, availTotalW * 0.58f);
         if (cfg.labelWidthMode == 1) {
-            // 固定宽度模式
             labelW = std::clamp(userCap, 120.0f, std::max(120.0f, availTotalW - 80.0f));
         } else {
-            // 随字体与内容自动伸缩模式
-            labelW = std::clamp(measured.Width + 14.0f, 140.0f, std::max(140.0f, hardCap));
+            labelW = std::clamp(measured.Width + 12.0f, 140.0f, std::max(140.0f, hardCap));
         }
     }
 
     g_app.leftLabelRect = Gdiplus::RectF(contentStartX, 0.0f, labelW, static_cast<float>(h));
-    g.DrawString(leftLabel.c_str(), -1, &titleFont, g_app.leftLabelRect, &sf,
-                 data.queryState == 2 ? &subBrush : &textBrush);
+    DrawMixedFontString(g, leftLabel, titleFontCN, titleFontEN, g_app.leftLabelRect,
+                        data.queryState == 2 ? subBrush : textBrush, false);
 
-    // 右侧彩色分段空间条
     if (data.queryState == 0 && data.dirTotalSize > 0 && !data.entries.empty()) {
         const float leftMargin  = contentStartX + labelW + 8.0f;
         const float rightMargin = 10.0f;
         const float barTop      = 6.0f;
         const float barHeight   = static_cast<float>(std::max(16, h - 12));
         const float availWidth  = static_cast<float>(w) - leftMargin - rightMargin;
+        const float gap         = static_cast<float>(cfg.segmentGap);
 
         if (availWidth >= 60.0f) {
             const auto* palette = GetThemePalette(cfg.colorTheme, isDark);
@@ -1515,7 +1737,7 @@ void PaintBar(HWND hwnd) {
                 if (segW < 4.0f) break;
 
                 BarSegment seg{};
-                seg.rect = Gdiplus::RectF(cursorX, barTop, std::max(2.0f, segW - 2.0f), barHeight);
+                seg.rect = Gdiplus::RectF(cursorX, barTop, std::max(2.0f, segW - gap), barHeight);
                 seg.name = e.name;
                 seg.fullPath = data.currentPath;
                 if (!seg.fullPath.empty() && seg.fullPath.back() != L'\\') seg.fullPath.push_back(L'\\');
@@ -1547,19 +1769,20 @@ void PaintBar(HWND hwnd) {
     float rad = static_cast<float>(cfg.cornerRadius);
     for (size_t i = 0; i < g_app.segments.size(); ++i) {
         const auto& seg = g_app.segments[i];
-        Gdiplus::SolidBrush segBrush(seg.color);
-        FillRoundedRect(g, seg.rect, rad, segBrush);
+        DrawStyledSegment(g, seg.rect, seg.color, cfg.barStyle, rad);
 
         if (static_cast<int>(i) == g_app.hoveredIdx) {
+            Gdiplus::GraphicsPath hiPath;
+            BuildRoundedPath(hiPath, seg.rect, cfg.barStyle == 2 ? seg.rect.Height * 0.5f : rad);
             Gdiplus::Pen hiPen(Gdiplus::Color(255, 255, 255, 255), 1.5f);
-            g.DrawRectangle(&hiPen, seg.rect);
+            g.DrawPath(&hiPen, &hiPath);
         }
 
         if (seg.rect.Width >= 56.0f) {
             std::wostringstream oss;
             oss << seg.name << L" " << static_cast<int>(seg.ratio * 100.0f + 0.5f) << L"%";
-            Gdiplus::RectF txtRc(seg.rect.X + 4.0f, seg.rect.Y, seg.rect.Width - 8.0f, seg.rect.Height);
-            g.DrawString(oss.str().c_str(), -1, &segFont, txtRc, &sf, &whiteBrush);
+            Gdiplus::RectF txtRc(seg.rect.X + 5.0f, seg.rect.Y, seg.rect.Width - 10.0f, seg.rect.Height);
+            DrawMixedFontString(g, oss.str(), segFontCN, segFontEN, txtRc, segTextBrush, false);
         }
     }
 
@@ -1571,7 +1794,7 @@ void PaintBar(HWND hwnd) {
 }
 
 // ----------------------------------------------------------------------------
-// 辅助对话框：选择字体 / 选择自定义图标文件
+// 辅助对话框：字体 / 颜色 / 图标文件选择
 // ----------------------------------------------------------------------------
 bool BrowseIconFile(HWND owner, std::wstring& outPath) {
     wchar_t fileBuf[MAX_PATH] = {};
@@ -1612,34 +1835,94 @@ bool PickFontDialog(HWND owner, std::wstring& ioFontName, int& ioFontSize) {
     return false;
 }
 
+bool PickColorDialog(HWND owner, COLORREF& ioColor) {
+    static COLORREF customColors[16] = {};
+    CHOOSECOLORW cc{};
+    cc.lStructSize  = sizeof(cc);
+    cc.hwndOwner    = owner;
+    cc.rgbResult    = ioColor;
+    cc.lpCustColors = customColors;
+    cc.Flags        = CC_RGBINIT | CC_FULLOPEN;
+    if (ChooseColorW(&cc)) {
+        ioColor = cc.rgbResult;
+        return true;
+    }
+    return false;
+}
+
 // ----------------------------------------------------------------------------
-// 个性化设置窗口 (双栏分区 Win32 原生对话框，涵盖全部 6 项自定义能力)
+// 属性拖拽排序列表辅助函数 (WC_LISTVIEWW)
+// ----------------------------------------------------------------------------
+void PopulatePropOrderList(HWND hList, const UserSettings& cur) {
+    ListView_DeleteAllItems(hList);
+    for (int i = 0; i < kPropCount; ++i) {
+        int propId = cur.propOrder[static_cast<size_t>(i)];
+        LVITEMW item{};
+        item.mask     = LVIF_TEXT | LVIF_PARAM;
+        item.iItem    = i;
+        item.pszText  = const_cast<LPWSTR>(GetPropFieldDisplayName(propId));
+        item.lParam   = static_cast<LPARAM>(propId);
+        int inserted  = ListView_InsertItem(hList, &item);
+        if (inserted >= 0) {
+            ListView_SetCheckState(hList, inserted, cur.propEnabled[static_cast<size_t>(propId)] ? TRUE : FALSE);
+        }
+    }
+}
+
+void MoveListViewItem(HWND hList, int fromIdx, int toIdx) {
+    int cnt = ListView_GetItemCount(hList);
+    if (fromIdx < 0 || fromIdx >= cnt || toIdx < 0 || toIdx >= cnt || fromIdx == toIdx) return;
+
+    wchar_t textBuf[128] = {};
+    LVITEMW item{};
+    item.mask       = LVIF_TEXT | LVIF_PARAM;
+    item.iItem      = fromIdx;
+    item.pszText    = textBuf;
+    item.cchTextMax = ARRAYSIZE(textBuf);
+    if (!ListView_GetItem(hList, &item)) return;
+    BOOL checked = ListView_GetCheckState(hList, fromIdx);
+
+    ListView_DeleteItem(hList, fromIdx);
+
+    item.iItem = toIdx;
+    int newIdx = ListView_InsertItem(hList, &item);
+    if (newIdx >= 0) {
+        ListView_SetCheckState(hList, newIdx, checked);
+        ListView_SetItemState(hList, newIdx, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 个性化设置窗口 (双栏分区 + 属性拖拽排序 + 自定义程序与托盘图标)
 // ----------------------------------------------------------------------------
 void PopulateSettingsControls(HWND hwnd, const UserSettings& cur) {
-    SetDlgItemTextW(hwnd, IDC_EDIT_IDLE_TITLE, cur.customIdleTitle.c_str());
+    g_app.editBgColor   = cur.customBgColor;
+    g_app.editTextColor = cur.customTextColor;
+
+    SendDlgItemMessageW(hwnd, IDC_COMBO_BAR_STYLE, CB_SETCURSEL, cur.barStyle, 0);
+    SendDlgItemMessageW(hwnd, IDC_COMBO_BG_MODE, CB_SETCURSEL, cur.barBgMode, 0);
     SendDlgItemMessageW(hwnd, IDC_COMBO_THEME, CB_SETCURSEL, cur.colorTheme, 0);
-    SetDlgItemTextW(hwnd, IDC_COMBO_FONT, cur.fontName.c_str());
-    SetDlgItemInt(hwnd, IDC_EDIT_FONT_SIZE, cur.fontSize, FALSE);
     SetDlgItemInt(hwnd, IDC_EDIT_HEIGHT, cur.barHeight, FALSE);
     SetDlgItemInt(hwnd, IDC_EDIT_OPACITY, cur.barOpacity, FALSE);
     SetDlgItemInt(hwnd, IDC_EDIT_RADIUS, cur.cornerRadius, FALSE);
+    SetDlgItemInt(hwnd, IDC_EDIT_SEG_GAP, cur.segmentGap, FALSE);
+    CheckDlgButton(hwnd, IDC_CHK_SHOW_BORDER, cur.showBorder ? BST_CHECKED : BST_UNCHECKED);
+
+    SetDlgItemTextW(hwnd, IDC_COMBO_FONT_CN, cur.fontNameCN.c_str());
+    SetDlgItemTextW(hwnd, IDC_COMBO_FONT_EN, cur.fontNameEN.c_str());
+    SetDlgItemInt(hwnd, IDC_EDIT_FONT_SIZE, cur.fontSize, FALSE);
     SendDlgItemMessageW(hwnd, IDC_COMBO_LABEL_MODE, CB_SETCURSEL, cur.labelWidthMode, 0);
     SetDlgItemInt(hwnd, IDC_EDIT_LABEL_WIDTH, cur.labelMaxWidth, FALSE);
+    SetDlgItemTextW(hwnd, IDC_EDIT_IDLE_TITLE, cur.customIdleTitle.c_str());
 
-    SendDlgItemMessageW(hwnd, IDC_COMBO_DOCK_POS, CB_SETCURSEL, cur.dockPosition, 0);
-    SendDlgItemMessageW(hwnd, IDC_COMBO_DOCK_OVERLAP, CB_SETCURSEL, cur.dockOverlap, 0);
-    SendDlgItemMessageW(hwnd, IDC_COMBO_MAX_BEHAVIOR, CB_SETCURSEL, cur.maximizedBehavior, 0);
-    SetDlgItemInt(hwnd, IDC_EDIT_OFFSET_Y, static_cast<UINT>(cur.dockOffsetY), TRUE);
+    SendDlgItemMessageW(hwnd, IDC_COMBO_BOTTOM_DOCK, CB_SETCURSEL, cur.bottomDockMode, 0);
 
-    CheckDlgButton(hwnd, IDC_CHK_FILE_INFO,     cur.showSelectedFileInfo   ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwnd, IDC_CHK_FOLDER_INFO,   cur.showSelectedFolderInfo ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwnd, IDC_CHK_PROP_SIZE,     cur.propShowSize           ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwnd, IDC_CHK_PROP_TYPE,     cur.propShowType           ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwnd, IDC_CHK_PROP_MODIFIED, cur.propShowModified       ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwnd, IDC_CHK_PROP_CREATED,  cur.propShowCreated        ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwnd, IDC_CHK_PROP_ATTRS,    cur.propShowAttrs          ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwnd, IDC_CHK_PROP_PATH,     cur.propShowPath           ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_FILE_INFO,   cur.showSelectedFileInfo   ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_FOLDER_INFO, cur.showSelectedFolderInfo ? BST_CHECKED : BST_UNCHECKED);
+    HWND hList = GetDlgItem(hwnd, IDC_LIST_PROP_ORDER);
+    if (hList) PopulatePropOrderList(hList, cur);
 
+    SetDlgItemTextW(hwnd, IDC_EDIT_ICON_APP,    cur.iconPathAppWindow.c_str());
     SetDlgItemTextW(hwnd, IDC_EDIT_ICON_ACTIVE, cur.iconPathActive.c_str());
     SetDlgItemTextW(hwnd, IDC_EDIT_ICON_SCAN,   cur.iconPathScanning.c_str());
     SetDlgItemTextW(hwnd, IDC_EDIT_ICON_IDLE,   cur.iconPathIdle.c_str());
@@ -1670,117 +1953,190 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 return c;
             };
 
-            // ==================== 左栏：外观、字体与吸附 ====================
-            addCtrl(L"BUTTON", L"外观、字体与文字栏宽度", BS_GROUPBOX, 14, 10, 344, 224, 0);
+            // ==================== 左栏：空间条外观、中英字体、底部吸附 ====================
+            addCtrl(L"BUTTON", L"空间条外观样式自定义", BS_GROUPBOX, 14, 10, 356, 206, 0);
 
-            addCtrl(L"STATIC", L"配色主题:", 0, 26, 36, 70, 20, 0);
-            HWND cbTheme = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 100, 32, 244, 120, IDC_COMBO_THEME);
-            SendMessageW(cbTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"默认多彩 (自适应深浅色)"));
+            addCtrl(L"STATIC", L"绘制样式:", 0, 26, 36, 66, 20, 0);
+            HWND cbStyle = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 96, 32, 114, 110, IDC_COMBO_BAR_STYLE);
+            SendMessageW(cbStyle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"扁平现代"));
+            SendMessageW(cbStyle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"立体渐变"));
+            SendMessageW(cbStyle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"胶囊分段"));
+            SendMessageW(cbStyle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"极简线框"));
+
+            addCtrl(L"STATIC", L"配色:", 0, 218, 36, 36, 20, 0);
+            HWND cbTheme = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 256, 32, 102, 110, IDC_COMBO_THEME);
+            SendMessageW(cbTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"默认多彩"));
             SendMessageW(cbTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"柔和莫兰迪"));
             SendMessageW(cbTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"商务蓝橙"));
             SendMessageW(cbTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"科技霓虹"));
 
-            addCtrl(L"STATIC", L"程序字体:", 0, 26, 68, 70, 20, 0);
-            HWND cbFont = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL, 100, 64, 168, 160, IDC_COMBO_FONT);
-            const wchar_t* kFonts[] = { L"Microsoft YaHei UI", L"Segoe UI", L"SimSun", L"SimHei", L"DengXian", L"KaiTi", L"Consolas" };
-            for (const auto* f : kFonts) SendMessageW(cbFont, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(f));
-            addCtrl(L"BUTTON", L"选择...", 0, 274, 63, 70, 25, IDC_BTN_PICK_FONT);
+            addCtrl(L"STATIC", L"背景色彩:", 0, 26, 68, 66, 20, 0);
+            HWND cbBg = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 96, 64, 114, 110, IDC_COMBO_BG_MODE);
+            SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"跟随系统深浅"));
+            SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"浅色背景"));
+            SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"深色背景"));
+            SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自定义颜色"));
+            addCtrl(L"BUTTON", L"背景色", 0, 218, 63, 66, 25, IDC_BTN_PICK_BG_COLOR);
+            addCtrl(L"BUTTON", L"文字色", 0, 290, 63, 68, 25, IDC_BTN_PICK_TXT_COLOR);
 
-            addCtrl(L"STATIC", L"字号(7-18):", 0, 26, 100, 74, 20, 0);
-            addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, 100, 96, 46, 24, IDC_EDIT_FONT_SIZE);
-            addCtrl(L"STATIC", L"高度(28-64):", 0, 158, 100, 82, 20, 0);
-            addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, 242, 96, 46, 24, IDC_EDIT_HEIGHT);
+            addCtrl(L"STATIC", L"高度(28-64):", 0, 26, 102, 82, 20, 0);
+            addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, 110, 98, 44, 24, IDC_EDIT_HEIGHT);
+            addCtrl(L"STATIC", L"不透明(140-255):", 0, 166, 102, 106, 20, 0);
+            addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, 274, 98, 44, 24, IDC_EDIT_OPACITY);
 
-            addCtrl(L"STATIC", L"透明(140-255):", 0, 26, 132, 96, 20, 0);
-            addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, 122, 128, 46, 24, IDC_EDIT_OPACITY);
-            addCtrl(L"STATIC", L"圆角(0-10):", 0, 182, 132, 74, 20, 0);
-            addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, 258, 128, 46, 24, IDC_EDIT_RADIUS);
+            addCtrl(L"STATIC", L"圆角(0-12):", 0, 26, 134, 76, 20, 0);
+            addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, 110, 130, 44, 24, IDC_EDIT_RADIUS);
+            addCtrl(L"STATIC", L"色块间距(0-8):", 0, 166, 134, 94, 20, 0);
+            addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, 274, 130, 44, 24, IDC_EDIT_SEG_GAP);
 
-            addCtrl(L"STATIC", L"文字栏宽:", 0, 26, 164, 70, 20, 0);
-            HWND cbLblMode = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 100, 160, 150, 90, IDC_COMBO_LABEL_MODE);
-            SendMessageW(cbLblMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"随字体自动伸缩"));
-            SendMessageW(cbLblMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"固定宽度"));
-            addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, 258, 160, 56, 24, IDC_EDIT_LABEL_WIDTH);
-            addCtrl(L"STATIC", L"px", 0, 318, 164, 24, 20, 0);
+            addCtrl(L"BUTTON", L"显示空间条外边框", BS_AUTOCHECKBOX, 26, 164, 150, 22, IDC_CHK_SHOW_BORDER);
 
-            addCtrl(L"STATIC", L"无目录标题:", 0, 26, 198, 76, 20, 0);
-            addCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 104, 194, 240, 24, IDC_EDIT_IDLE_TITLE);
+            addCtrl(L"STATIC", L"无目录标题:", 0, 26, 188, 76, 20, 0);
+            addCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 104, 185, 254, 23, IDC_EDIT_IDLE_TITLE);
 
-            // 左栏下：吸附位置与重叠策略
-            addCtrl(L"BUTTON", L"资源管理器吸附位置与重叠 (含满屏策略)", BS_GROUPBOX, 14, 242, 344, 166, 0);
+            // 左栏中：中英文字体独立自定义 & 文字栏宽度
+            addCtrl(L"BUTTON", L"中英文字体与文字栏宽度", BS_GROUPBOX, 14, 224, 356, 158, 0);
 
-            addCtrl(L"STATIC", L"吸附位置:", 0, 26, 268, 70, 20, 0);
-            HWND cbPos = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 100, 264, 244, 90, IDC_COMBO_DOCK_POS);
-            SendMessageW(cbPos, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"资源管理器底部"));
-            SendMessageW(cbPos, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"资源管理器顶部"));
+            addCtrl(L"STATIC", L"中文字体:", 0, 26, 250, 66, 20, 0);
+            HWND cbCn = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL, 96, 246, 190, 140, IDC_COMBO_FONT_CN);
+            const wchar_t* kCnFonts[] = { L"Microsoft YaHei UI", L"SimHei", L"SimSun", L"DengXian", L"KaiTi", L"FangSong" };
+            for (const auto* f : kCnFonts) SendMessageW(cbCn, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(f));
+            addCtrl(L"BUTTON", L"选择...", 0, 292, 245, 66, 25, IDC_BTN_PICK_FONT_CN);
 
-            addCtrl(L"STATIC", L"窗口重叠:", 0, 26, 302, 70, 20, 0);
-            HWND cbOvl = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 100, 298, 244, 90, IDC_COMBO_DOCK_OVERLAP);
-            SendMessageW(cbOvl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"内嵌重叠 (贴在窗口内部边缘)"));
-            SendMessageW(cbOvl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"外侧贴靠 (与窗口不重叠)"));
+            addCtrl(L"STATIC", L"英文字体:", 0, 26, 282, 66, 20, 0);
+            HWND cbEn = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL, 96, 278, 190, 140, IDC_COMBO_FONT_EN);
+            const wchar_t* kEnFonts[] = { L"Segoe UI", L"Consolas", L"Arial", L"Calibri", L"Tahoma", L"Verdana" };
+            for (const auto* f : kEnFonts) SendMessageW(cbEn, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(f));
+            addCtrl(L"BUTTON", L"选择...", 0, 292, 277, 66, 25, IDC_BTN_PICK_FONT_EN);
 
-            addCtrl(L"STATIC", L"满屏策略:", 0, 26, 336, 70, 20, 0);
-            HWND cbMax = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 100, 332, 244, 110, IDC_COMBO_MAX_BEHAVIOR);
-            SendMessageW(cbMax, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"跟随上述设置 (自动防出界)"));
-            SendMessageW(cbMax, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"满屏时强制内嵌重叠"));
-            SendMessageW(cbMax, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"满屏时贴靠屏幕工作区边缘"));
+            addCtrl(L"STATIC", L"字号(7-18):", 0, 26, 314, 74, 20, 0);
+            addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, 102, 310, 44, 24, IDC_EDIT_FONT_SIZE);
 
-            addCtrl(L"STATIC", L"垂直偏移 (-120 ~ 120 px):", 0, 26, 370, 168, 20, 0);
-            addCtrl(L"EDIT", L"", WS_BORDER, 200, 366, 70, 24, IDC_EDIT_OFFSET_Y);
+            addCtrl(L"STATIC", L"文字栏宽:", 0, 26, 346, 66, 20, 0);
+            HWND cbLbl = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 96, 342, 166, 90, IDC_COMBO_LABEL_MODE);
+            SendMessageW(cbLbl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"随字体内容自动伸缩"));
+            SendMessageW(cbLbl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"固定宽度"));
+            addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, 270, 342, 58, 24, IDC_EDIT_LABEL_WIDTH);
+            addCtrl(L"STATIC", L"px", 0, 332, 346, 22, 20, 0);
 
-            // ==================== 右栏：选中属性模式 & 状态图标 ====================
-            addCtrl(L"BUTTON", L"单击选中项属性模式自定义", BS_GROUPBOX, 370, 10, 344, 174, 0);
+            // 左栏下：精简后的底部吸附位置
+            addCtrl(L"BUTTON", L"窗口底部吸附方式", BS_GROUPBOX, 14, 390, 356, 66, 0);
+            addCtrl(L"STATIC", L"吸附模式:", 0, 26, 418, 66, 20, 0);
+            HWND cbDock = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 96, 414, 262, 90, IDC_COMBO_BOTTOM_DOCK);
+            SendMessageW(cbDock, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"窗口底部内嵌重叠 (贴在窗口底部内侧)"));
+            SendMessageW(cbDock, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"窗口底部外侧贴靠 (贴在窗口底部外侧)"));
 
-            addCtrl(L"BUTTON", L"单击选中【具体文件】时切换为属性模式", BS_AUTOCHECKBOX, 384, 34, 316, 22, IDC_CHK_FILE_INFO);
-            addCtrl(L"BUTTON", L"单击选中【文件夹】时切换为属性模式",   BS_AUTOCHECKBOX, 384, 60, 316, 22, IDC_CHK_FOLDER_INFO);
+            // ==================== 右栏：属性拖拽排序 & 程序/托盘图标 ====================
+            addCtrl(L"BUTTON", L"单击选中属性模式（勾选并上下拖拽调整顺序）", BS_GROUPBOX, 382, 10, 360, 222, 0);
 
-            addCtrl(L"STATIC", L"自定义显示的属性项:", 0, 384, 88, 160, 20, 0);
-            addCtrl(L"BUTTON", L"大小 (含精确字节)", BS_AUTOCHECKBOX, 384, 110, 155, 22, IDC_CHK_PROP_SIZE);
-            addCtrl(L"BUTTON", L"文件/目录类型",     BS_AUTOCHECKBOX, 548, 110, 150, 22, IDC_CHK_PROP_TYPE);
-            addCtrl(L"BUTTON", L"修改时间",          BS_AUTOCHECKBOX, 384, 134, 155, 22, IDC_CHK_PROP_MODIFIED);
-            addCtrl(L"BUTTON", L"创建时间",          BS_AUTOCHECKBOX, 548, 134, 150, 22, IDC_CHK_PROP_CREATED);
-            addCtrl(L"BUTTON", L"系统属性(只读等)",  BS_AUTOCHECKBOX, 384, 158, 155, 22, IDC_CHK_PROP_ATTRS);
-            addCtrl(L"BUTTON", L"完整路径",          BS_AUTOCHECKBOX, 548, 158, 150, 22, IDC_CHK_PROP_PATH);
+            addCtrl(L"BUTTON", L"单击选中【具体文件】切换属性模式", BS_AUTOCHECKBOX, 396, 32, 330, 22, IDC_CHK_FILE_INFO);
+            addCtrl(L"BUTTON", L"单击选中【文件夹】切换属性模式",   BS_AUTOCHECKBOX, 396, 56, 330, 22, IDC_CHK_FOLDER_INFO);
+            addCtrl(L"STATIC", L"按住鼠标左键上下拖拽条目即可调整显示顺序:", 0, 396, 82, 330, 18, 0);
 
-            // 右栏下：不同状态图标自定义
-            addCtrl(L"BUTTON", L"不同状态显示图标 (.ico/.png/.bmp，留空用内置)", BS_GROUPBOX, 370, 192, 344, 216, 0);
+            HWND hList = CreateWindowExW(
+                WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                396, 102, 332, 120, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LIST_PROP_ORDER)),
+                g_app.hInstance, nullptr
+            );
+            SendMessageW(hList, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+            ListView_SetExtendedListViewStyle(hList, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+            LVCOLUMNW col{};
+            col.mask = LVCF_WIDTH;
+            col.cx   = 308;
+            ListView_InsertColumn(hList, 0, &col);
+
+            // 右栏下：自定义程序图标 & 各状态托盘图标
+            addCtrl(L"BUTTON", L"自定义程序图标与托盘状态图标 (.ico/.png/.bmp)", BS_GROUPBOX, 382, 240, 360, 216, 0);
 
             struct IconRow { const wchar_t* label; int editId; int btnId; int y; };
-            const IconRow rows[5] = {
-                { L"活跃状态:", IDC_EDIT_ICON_ACTIVE, IDC_BTN_BROWSE_ACTIVE, 220 },
-                { L"扫描状态:", IDC_EDIT_ICON_SCAN,   IDC_BTN_BROWSE_SCAN,   256 },
-                { L"空闲状态:", IDC_EDIT_ICON_IDLE,   IDC_BTN_BROWSE_IDLE,   292 },
-                { L"属性模式:", IDC_EDIT_ICON_PROP,   IDC_BTN_BROWSE_PROP,   328 },
-                { L"异常状态:", IDC_EDIT_ICON_ERROR,  IDC_BTN_BROWSE_ERROR,  364 },
+            const IconRow rows[6] = {
+                { L"设置程序:", IDC_EDIT_ICON_APP,    IDC_BTN_BROWSE_APP,    264 },
+                { L"托盘活跃:", IDC_EDIT_ICON_ACTIVE, IDC_BTN_BROWSE_ACTIVE, 295 },
+                { L"托盘扫描:", IDC_EDIT_ICON_SCAN,   IDC_BTN_BROWSE_SCAN,   326 },
+                { L"托盘空闲:", IDC_EDIT_ICON_IDLE,   IDC_BTN_BROWSE_IDLE,   357 },
+                { L"托盘属性:", IDC_EDIT_ICON_PROP,   IDC_BTN_BROWSE_PROP,   388 },
+                { L"托盘异常:", IDC_EDIT_ICON_ERROR,  IDC_BTN_BROWSE_ERROR,  419 },
             };
             for (const auto& r : rows) {
-                addCtrl(L"STATIC", r.label, 0, 384, r.y + 3, 66, 20, 0);
-                addCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 452, r.y, 194, 24, r.editId);
-                addCtrl(L"BUTTON", L"浏览...", 0, 652, r.y - 1, 52, 26, r.btnId);
+                addCtrl(L"STATIC", r.label, 0, 396, r.y + 3, 64, 20, 0);
+                addCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 462, r.y, 208, 24, r.editId);
+                addCtrl(L"BUTTON", L"浏览...", 0, 676, r.y - 1, 54, 26, r.btnId);
             }
 
             // ==================== 底部操作栏 ====================
-            addCtrl(L"BUTTON", L"保存并立即生效", BS_DEFPUSHBUTTON, 14, 422, 136, 34, IDC_BTN_SAVE);
-            addCtrl(L"BUTTON", L"恢复默认设置",   0, 164, 422, 120, 34, IDC_BTN_RESET);
-            addCtrl(L"BUTTON", L"立即生成诊断报告并打开日志目录", 0, 484, 422, 230, 34, IDC_BTN_OPEN_LOGS);
+            addCtrl(L"BUTTON", L"保存并立即生效", BS_DEFPUSHBUTTON, 14, 468, 136, 34, IDC_BTN_SAVE);
+            addCtrl(L"BUTTON", L"恢复默认设置",   0, 164, 468, 120, 34, IDC_BTN_RESET);
+            addCtrl(L"BUTTON", L"立即生成诊断报告并打开日志目录", 0, 512, 468, 230, 34, IDC_BTN_OPEN_LOGS);
 
             PopulateSettingsControls(hwnd, cur);
             return 0;
         }
 
+        case WM_NOTIFY: {
+            auto* nmhdr = reinterpret_cast<NMHDR*>(lParam);
+            if (nmhdr && nmhdr->idFrom == IDC_LIST_PROP_ORDER && nmhdr->code == LVN_BEGINDRAG) {
+                auto* nmlv = reinterpret_cast<NMLISTVIEW*>(lParam);
+                g_app.dragPropIndex = nmlv->iItem;
+                SetCapture(hwnd);
+                SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+            }
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            if (g_app.dragPropIndex >= 0) {
+                HWND hList = GetDlgItem(hwnd, IDC_LIST_PROP_ORDER);
+                if (hList) {
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    ScreenToClient(hList, &pt);
+                    LVHITTESTINFO hti{};
+                    hti.pt = pt;
+                    int target = ListView_HitTest(hList, &hti);
+                    if (target >= 0 && target != g_app.dragPropIndex) {
+                        MoveListViewItem(hList, g_app.dragPropIndex, target);
+                        g_app.dragPropIndex = target;
+                    }
+                }
+                SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP:
+        case WM_CAPTURECHANGED: {
+            if (g_app.dragPropIndex >= 0) {
+                g_app.dragPropIndex = -1;
+                if (msg == WM_LBUTTONUP) ReleaseCapture();
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            }
+            return 0;
+        }
+
         case WM_COMMAND: {
             int id = LOWORD(wParam);
-            if (id == IDC_BTN_PICK_FONT) {
+            if (id == IDC_BTN_PICK_BG_COLOR) {
+                if (PickColorDialog(hwnd, g_app.editBgColor)) {
+                    SendDlgItemMessageW(hwnd, IDC_COMBO_BG_MODE, CB_SETCURSEL, 3, 0);
+                }
+            } else if (id == IDC_BTN_PICK_TXT_COLOR) {
+                if (PickColorDialog(hwnd, g_app.editTextColor)) {
+                    SendDlgItemMessageW(hwnd, IDC_COMBO_BG_MODE, CB_SETCURSEL, 3, 0);
+                }
+            } else if (id == IDC_BTN_PICK_FONT_CN || id == IDC_BTN_PICK_FONT_EN) {
+                int targetCombo = (id == IDC_BTN_PICK_FONT_CN) ? IDC_COMBO_FONT_CN : IDC_COMBO_FONT_EN;
                 wchar_t fBuf[128] = {};
-                GetDlgItemTextW(hwnd, IDC_COMBO_FONT, fBuf, ARRAYSIZE(fBuf));
+                GetDlgItemTextW(hwnd, targetCombo, fBuf, ARRAYSIZE(fBuf));
                 std::wstring fName = fBuf[0] ? fBuf : L"Microsoft YaHei UI";
                 int fSize = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_FONT_SIZE, nullptr, FALSE)), 7, 18);
                 if (PickFontDialog(hwnd, fName, fSize)) {
-                    SetDlgItemTextW(hwnd, IDC_COMBO_FONT, fName.c_str());
+                    SetDlgItemTextW(hwnd, targetCombo, fName.c_str());
                     SetDlgItemInt(hwnd, IDC_EDIT_FONT_SIZE, fSize, FALSE);
                 }
-            } else if (id >= IDC_BTN_BROWSE_ACTIVE && id <= IDC_BTN_BROWSE_ERROR) {
-                int editId = IDC_EDIT_ICON_ACTIVE + (id - IDC_BTN_BROWSE_ACTIVE);
+            } else if (id >= IDC_BTN_BROWSE_APP && id <= IDC_BTN_BROWSE_ERROR) {
+                int editId = IDC_EDIT_ICON_APP + (id - IDC_BTN_BROWSE_APP);
                 std::wstring picked;
                 if (BrowseIconFile(hwnd, picked)) {
                     SetDlgItemTextW(hwnd, editId, picked.c_str());
@@ -1792,38 +2148,55 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     GetDlgItemTextW(hwnd, cid, b, ARRAYSIZE(b));
                     return b;
                 };
-                s.customIdleTitle        = getText(IDC_EDIT_IDLE_TITLE);
-                s.fontName               = getText(IDC_COMBO_FONT);
-                if (s.fontName.empty()) s.fontName = L"Microsoft YaHei UI";
-                s.fontSize               = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_FONT_SIZE, nullptr, FALSE)), 7, 18);
-                s.colorTheme             = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_THEME, CB_GETCURSEL, 0, 0)), 0, 3);
-                s.barHeight              = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_HEIGHT, nullptr, FALSE)), 28, 64);
-                s.barOpacity             = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_OPACITY, nullptr, FALSE)), 140, 255);
-                s.cornerRadius           = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_RADIUS, nullptr, FALSE)), 0, 10);
-                s.labelWidthMode         = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_LABEL_MODE, CB_GETCURSEL, 0, 0)), 0, 1);
-                s.labelMaxWidth          = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_LABEL_WIDTH, nullptr, FALSE)), 140, 700);
+                s.customIdleTitle = getText(IDC_EDIT_IDLE_TITLE);
 
-                s.dockPosition           = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_DOCK_POS, CB_GETCURSEL, 0, 0)), 0, 1);
-                s.dockOverlap            = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_DOCK_OVERLAP, CB_GETCURSEL, 0, 0)), 0, 1);
-                s.maximizedBehavior      = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_MAX_BEHAVIOR, CB_GETCURSEL, 0, 0)), 0, 2);
-                BOOL okOff = FALSE;
-                int offVal = static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_OFFSET_Y, &okOff, TRUE));
-                s.dockOffsetY            = okOff ? std::clamp(offVal, -120, 120) : 0;
+                s.fontNameCN = getText(IDC_COMBO_FONT_CN);
+                s.fontNameEN = getText(IDC_COMBO_FONT_EN);
+                if (s.fontNameCN.empty()) s.fontNameCN = L"Microsoft YaHei UI";
+                if (s.fontNameEN.empty()) s.fontNameEN = L"Segoe UI";
+                s.fontSize = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_FONT_SIZE, nullptr, FALSE)), 7, 18);
 
-                s.showSelectedFileInfo   = (IsDlgButtonChecked(hwnd, IDC_CHK_FILE_INFO)     == BST_CHECKED);
-                s.showSelectedFolderInfo = (IsDlgButtonChecked(hwnd, IDC_CHK_FOLDER_INFO)   == BST_CHECKED);
-                s.propShowSize           = (IsDlgButtonChecked(hwnd, IDC_CHK_PROP_SIZE)     == BST_CHECKED);
-                s.propShowType           = (IsDlgButtonChecked(hwnd, IDC_CHK_PROP_TYPE)     == BST_CHECKED);
-                s.propShowModified       = (IsDlgButtonChecked(hwnd, IDC_CHK_PROP_MODIFIED) == BST_CHECKED);
-                s.propShowCreated        = (IsDlgButtonChecked(hwnd, IDC_CHK_PROP_CREATED)  == BST_CHECKED);
-                s.propShowAttrs          = (IsDlgButtonChecked(hwnd, IDC_CHK_PROP_ATTRS)    == BST_CHECKED);
-                s.propShowPath           = (IsDlgButtonChecked(hwnd, IDC_CHK_PROP_PATH)     == BST_CHECKED);
+                s.barStyle        = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_BAR_STYLE, CB_GETCURSEL, 0, 0)), 0, 3);
+                s.barBgMode       = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_BG_MODE, CB_GETCURSEL, 0, 0)), 0, 3);
+                s.customBgColor   = g_app.editBgColor;
+                s.customTextColor = g_app.editTextColor;
+                s.colorTheme      = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_THEME, CB_GETCURSEL, 0, 0)), 0, 3);
+                s.barHeight       = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_HEIGHT, nullptr, FALSE)), 28, 64);
+                s.barOpacity      = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_OPACITY, nullptr, FALSE)), 140, 255);
+                s.cornerRadius    = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_RADIUS, nullptr, FALSE)), 0, 12);
+                s.segmentGap      = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_SEG_GAP, nullptr, FALSE)), 0, 8);
+                s.showBorder      = (IsDlgButtonChecked(hwnd, IDC_CHK_SHOW_BORDER) == BST_CHECKED);
+                s.labelWidthMode  = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_LABEL_MODE, CB_GETCURSEL, 0, 0)), 0, 1);
+                s.labelMaxWidth   = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_LABEL_WIDTH, nullptr, FALSE)), 140, 700);
 
-                s.iconPathActive         = getText(IDC_EDIT_ICON_ACTIVE);
-                s.iconPathScanning       = getText(IDC_EDIT_ICON_SCAN);
-                s.iconPathIdle           = getText(IDC_EDIT_ICON_IDLE);
-                s.iconPathFileProp       = getText(IDC_EDIT_ICON_PROP);
-                s.iconPathError          = getText(IDC_EDIT_ICON_ERROR);
+                s.bottomDockMode  = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_BOTTOM_DOCK, CB_GETCURSEL, 0, 0)), 0, 1);
+
+                s.showSelectedFileInfo   = (IsDlgButtonChecked(hwnd, IDC_CHK_FILE_INFO)   == BST_CHECKED);
+                s.showSelectedFolderInfo = (IsDlgButtonChecked(hwnd, IDC_CHK_FOLDER_INFO) == BST_CHECKED);
+
+                HWND hList = GetDlgItem(hwnd, IDC_LIST_PROP_ORDER);
+                if (hList) {
+                    int cnt = std::min(kPropCount, ListView_GetItemCount(hList));
+                    for (int i = 0; i < cnt; ++i) {
+                        LVITEMW item{};
+                        item.mask  = LVIF_PARAM;
+                        item.iItem = i;
+                        if (ListView_GetItem(hList, &item)) {
+                            int propId = static_cast<int>(item.lParam);
+                            if (propId >= 0 && propId < kPropCount) {
+                                s.propOrder[static_cast<size_t>(i)] = propId;
+                                s.propEnabled[static_cast<size_t>(propId)] = (ListView_GetCheckState(hList, i) != FALSE);
+                            }
+                        }
+                    }
+                }
+
+                s.iconPathAppWindow = getText(IDC_EDIT_ICON_APP);
+                s.iconPathActive    = getText(IDC_EDIT_ICON_ACTIVE);
+                s.iconPathScanning  = getText(IDC_EDIT_ICON_SCAN);
+                s.iconPathIdle      = getText(IDC_EDIT_ICON_IDLE);
+                s.iconPathFileProp  = getText(IDC_EDIT_ICON_PROP);
+                s.iconPathError     = getText(IDC_EDIT_ICON_ERROR);
 
                 {
                     std::unique_lock lock(g_app.settingsMutex);
@@ -1831,13 +2204,14 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 }
                 SaveUserSettings(s);
                 g_app.iconManager.Reload(s);
+                ApplyAppWindowIcons();
                 RefreshTrayIconForState(ComputeCurrentVisualState(s, g_app.uiData), true);
                 ApplyBarOpacity();
                 SyncBarPositionImmediate(g_app.targetExplorer.load(), true);
-                PushDiagEvent(L"用户保存并应用了个性化设置");
+                PushDiagEvent(L"用户保存并应用了 v1.5 个性化设置");
                 if (g_app.wakeBgEvent) SetEvent(g_app.wakeBgEvent);
 
-                MessageBoxW(hwnd, L"设置已保存并立即生效！", L"FolderSizeBar v1.4", MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(hwnd, L"设置已保存并立即生效！", L"FolderSizeBar v1.5", MB_OK | MB_ICONINFORMATION);
                 DestroyWindow(hwnd);
             } else if (id == IDC_BTN_RESET) {
                 UserSettings def{};
@@ -1855,7 +2229,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
 
         case WM_DESTROY:
-            g_app.hwndSettings = nullptr;
+            g_app.dragPropIndex = -1;
+            g_app.hwndSettings  = nullptr;
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -1875,22 +2250,23 @@ void OpenSettingsWindow() {
         wc.hInstance = g_app.hInstance;
         wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = L"FolderSizeBarSettingsClassV14";
+        wc.lpszClassName = L"FolderSizeBarSettingsClassV15";
         RegisterClassExW(&wc);
         clsRegistered = true;
     }
 
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
-    int winW = 744, winH = 510;
+    int winW = 772, winH = 556;
     g_app.hwndSettings = CreateWindowExW(
         WS_EX_TOPMOST,
-        L"FolderSizeBarSettingsClassV14",
-        L"FolderSizeBar v1.4 个性化设置",
+        L"FolderSizeBarSettingsClassV15",
+        L"FolderSizeBar v1.5 个性化设置",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         (sw - winW) / 2, (sh - winH) / 2, winW, winH,
         nullptr, nullptr, g_app.hInstance, nullptr
     );
+    ApplyAppWindowIcons();
     ShowWindow(g_app.hwndSettings, SW_SHOW);
     UpdateWindow(g_app.hwndSettings);
 }
@@ -2034,7 +2410,6 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_app.startTickMs = GetTickCount64();
 
-    // 注册全链路崩溃捕获（SEH + C++ terminate + CRT 异常）
     SetUnhandledExceptionFilter(CrashExceptionHandler);
     std::set_terminate(AppTerminateHandler);
     _set_invalid_parameter_handler(AppInvalidParamHandler);
@@ -2046,12 +2421,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
-    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_WIN95_CLASSES };
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_WIN95_CLASSES | ICC_LISTVIEW_CLASSES };
     InitCommonControlsEx(&icc);
 
     g_app.hInstance = hInstance;
     g_app.settings  = LoadUserSettings();
-    PushDiagEvent(L"FolderSizeBar v1.4 启动");
+    PushDiagEvent(L"FolderSizeBar v1.5 启动");
 
     Gdiplus::GdiplusStartupInput gdipInput{};
     ULONG_PTR gdipToken = 0;
@@ -2074,6 +2449,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         0, 0, 400, g_app.settings.barHeight,
         nullptr, nullptr, hInstance, nullptr
     );
+    ApplyAppWindowIcons();
     ApplyBarOpacity();
 
     g_app.hwndTooltip = CreateWindowExW(
@@ -2099,7 +2475,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_app.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_app.nid.uCallbackMessage = WM_TRAYICON;
     g_app.nid.hIcon = g_app.iconManager.GetTrayIcon(AppVisualState::Idle);
-    wcscpy_s(g_app.nid.szTip, L"FolderSizeBar v1.4 - 双击打开设置");
+    wcscpy_s(g_app.nid.szTip, L"FolderSizeBar v1.5 - 双击打开设置");
     Shell_NotifyIconW(NIM_ADD, &g_app.nid);
 
     g_app.wakeBgEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -2131,7 +2507,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (g_app.watchdogThread.joinable()) g_app.watchdogThread.join();
     g_app.volumes.StopAll();
 
-    // 必须在 GdiplusShutdown 前释放所有 Gdiplus::Bitmap 对象
     g_app.iconManager.Clear();
 
     if (g_app.wakeBgEvent) CloseHandle(g_app.wakeBgEvent);
