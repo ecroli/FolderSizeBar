@@ -215,7 +215,8 @@ public:
 
     bool QueryDirectory(const std::wstring& inputPath,
                         uint64_t& outDirTotalSize,
-                        std::vector<ChildEntry>& outEntries) const {
+                        std::vector<ChildEntry>& outEntries,
+                        size_t maxResults = 0) const {
         if (!IsReady()) return false;
         std::shared_lock lock(rwLock_);
         uint64_t dirIdx = ResolvePathLocked(inputPath);
@@ -237,10 +238,16 @@ public:
             outEntries.push_back({ child.name, child.totalSize, child.isDirectory, ratio });
         }
 
-        std::sort(outEntries.begin(), outEntries.end(), [](const ChildEntry& a, const ChildEntry& b) {
+        auto cmp = [](const ChildEntry& a, const ChildEntry& b) {
             if (a.size != b.size) return a.size > b.size;
             return a.name < b.name;
-        });
+        };
+        if (maxResults > 0 && outEntries.size() > maxResults) {
+            std::partial_sort(outEntries.begin(), outEntries.begin() + maxResults, outEntries.end(), cmp);
+            outEntries.resize(maxResults);
+        } else {
+            std::sort(outEntries.begin(), outEntries.end(), cmp);
+        }
         return true;
     }
 
@@ -449,15 +456,24 @@ private:
 
         std::vector<uint64_t> order;
         order.reserve(nodes_.size() / 2);
+        std::vector<uint8_t> visited(nodes_.size(), 0);
         std::vector<uint64_t> stack;
-        stack.push_back(kNtfsRootDirIndex);
+        if (kNtfsRootDirIndex < nodes_.size()) {
+            visited[kNtfsRootDirIndex] = 1;
+            stack.push_back(kNtfsRootDirIndex);
+        }
 
         while (!stack.empty()) {
             uint64_t u = stack.back();
             stack.pop_back();
             order.push_back(u);
             if (!nodes_[u].isReparse) {
-                for (uint64_t v : nodes_[u].children) stack.push_back(v);
+                for (uint64_t v : nodes_[u].children) {
+                    if (v < nodes_.size() && !visited[v]) {
+                        visited[v] = 1;
+                        stack.push_back(v);
+                    }
+                }
             }
         }
 
@@ -541,7 +557,7 @@ private:
     void ApplyUsnRecord(const USN_RECORD_V2* rec) {
         uint64_t idx = rec->FileReferenceNumber & kFrnIndexMask;
         uint64_t parentIdx = rec->ParentFileReferenceNumber & kFrnIndexMask;
-        if (idx >= kMaxSanityMftIndex || parentIdx >= kMaxSanityMftIndex) return;
+        if (idx < 16 || idx >= kMaxSanityMftIndex || parentIdx >= kMaxSanityMftIndex) return;
 
         bool isDir = (rec->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         DWORD reason = rec->Reason;
@@ -612,7 +628,7 @@ private:
             USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION |
             USN_REASON_DATA_OVERWRITE | USN_REASON_RENAME_NEW_NAME |
             USN_REASON_CLOSE;
-        readData.ReturnOnlyOnClose = FALSE;
+        readData.ReturnOnlyOnClose = TRUE;
         readData.Timeout = 0;
         readData.BytesToWaitFor = 1;
         readData.UsnJournalID = usnJournalData_.UsnJournalID;
