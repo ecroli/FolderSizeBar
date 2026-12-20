@@ -248,6 +248,7 @@ public:
 
     bool IsReady() const { return ready_.load(std::memory_order_acquire); }
     bool IsExternal() const { return isExternal_; }
+    DWORD GetLastWin32Error() const { return lastError_.load(std::memory_order_relaxed); }
     wchar_t DriveLetter() const { return driveLetter_; }
 
     HANDLE GetNotifyHandle() const {
@@ -274,9 +275,12 @@ public:
     }
 
     bool InitializeAndScan() {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         abortScan_.store(false, std::memory_order_release);
+        lastError_.store(0, std::memory_order_relaxed);
         isExternal_ = IsExternalOrRemovableVolume(driveLetter_);
+        if (!isExternal_) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
 
         std::wstring volumePath = std::wstring(L"\\\\.\\") + driveLetter_ + L":";
         HANDLE hVol = CreateFileW(
@@ -284,7 +288,7 @@ public:
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr
         );
-        if (hVol == INVALID_HANDLE_VALUE) return false;
+        if (hVol == INVALID_HANDLE_VALUE) { lastError_.store(GetLastError(), std::memory_order_relaxed); return false; }
         {
             std::lock_guard<std::mutex> lock(handleMutex_);
             volumeHandle_ = hVol;
@@ -309,6 +313,7 @@ public:
                              nullptr, 0, &volData_, sizeof(volData_), &bytesReturned, nullptr) ||
             volData_.BytesPerSector == 0 || volData_.BytesPerCluster == 0 ||
             volData_.BytesPerFileRecordSegment == 0) {
+            lastError_.store(GetLastError(), std::memory_order_relaxed);
             AbortAndReleaseHandles();
             return false;
         }
@@ -752,7 +757,13 @@ private:
                 if (abortScan_.load(std::memory_order_relaxed)) return false;
                 DWORD toRead = static_cast<DWORD>(std::min<uint64_t>(remaining, kChunkBytes));
                 DWORD bytesRead = 0;
-                if (!ReadFile(volumeHandle_, buffer.data(), toRead, &bytesRead, nullptr) || bytesRead == 0) break;
+                if (abortScan_.load(std::memory_order_acquire)) break;
+                if (!ReadFile(volumeHandle_, buffer.data(), toRead, &bytesRead, nullptr) || bytesRead == 0) {
+                    DWORD rErr = GetLastError();
+                    if (rErr != 0) lastError_.store(rErr, std::memory_order_relaxed);
+                    break;
+                }
+                if (isExternal_) Sleep(10);
 
                 uint32_t numRecs = bytesRead / recSize;
                 for (uint32_t i = 0; i < numRecs && currentRecordIndex < totalRecords; ++i, ++currentRecordIndex) {
@@ -1137,6 +1148,7 @@ private:
     bool                  usnAvailable_   = false;
     bool                  isExternal_     = false;
     std::atomic<bool>     abortScan_{ false };
+    std::atomic<DWORD>    lastError_{ 0 };
     std::atomic<bool>     ready_{ false };
     std::atomic<bool>     watcherRunning_{ false };
     mutable std::mutex    handleMutex_;
