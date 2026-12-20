@@ -1417,6 +1417,7 @@ struct AppState {
     UserSettings          settingsBeforeEdit{};
     bool                  populatingSettings = false;
     bool                  settingsSaved      = false;
+    bool                  settingsModalOpen  = false;
     int                   settingsActiveTab  = 0;
     HFONT                 settingsUiFont     = nullptr;
     int                   hoveredIdx      = -2;
@@ -1439,6 +1440,12 @@ struct AppState {
 };
 
 static AppState g_app;
+
+struct ScopedSettingsModal {
+    ScopedSettingsModal()  { g_app.settingsModalOpen = true; }
+    ~ScopedSettingsModal() { g_app.settingsModalOpen = false; }
+};
+
 
 void UpdateSharedBreadcrumbInRam(const std::wstring& latestEvent = L"") {
     if (!g_app.sharedCrumb) return;
@@ -2611,16 +2618,64 @@ bool IsOwnAppWindowOrOwnedDialog(HWND hwnd) {
     return pid == GetCurrentProcessId();
 }
 
-HWND FindAnyVisibleExplorerWindow() {
-    HWND found = nullptr;
+bool IsExplorerVisiblyUnoccluded(HWND expHwnd) {
+    if (!expHwnd || !IsWindow(expHwnd) || !IsWindowVisible(expHwnd) || IsIconic(expHwnd)) return false;
+    RECT expRc{};
+    if (FAILED(DwmGetWindowAttribute(expHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &expRc, sizeof(expRc)))) {
+        GetWindowRect(expHwnd, &expRc);
+    }
+    int expW = expRc.right - expRc.left;
+    int expH = expRc.bottom - expRc.top;
+    if (expW <= 40 || expH <= 40) return false;
+
+    // 采样资源管理器底边贴靠区 3 点及中心点，判断其是否被其他应用程序完全遮挡
+    POINT pts[4] = {
+        { expRc.left + expW / 2,       expRc.top + expH / 2 },
+        { expRc.left + expW / 4,       expRc.bottom - 18 },
+        { expRc.left + expW / 2,       expRc.bottom - 18 },
+        { expRc.left + (expW * 3) / 4, expRc.bottom - 18 }
+    };
+    bool covered[4] = { false, false, false, false };
+
+    for (HWND cur = GetWindow(expHwnd, GW_HWNDPREV); cur != nullptr; cur = GetWindow(cur, GW_HWNDPREV)) {
+        if (!IsWindowVisible(cur) || IsIconic(cur)) continue;
+        if (IsOwnAppWindowOrOwnedDialog(cur)) continue;
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) continue;
+        LONG exStyle = GetWindowLongW(cur, GWL_EXSTYLE);
+        if (exStyle & WS_EX_LAYERED) {
+            BYTE alpha = 255;
+            DWORD flags = 0;
+            if (GetLayeredWindowAttributes(cur, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha < 40) continue;
+        }
+        RECT curRc{};
+        if (FAILED(DwmGetWindowAttribute(cur, DWMWA_EXTENDED_FRAME_BOUNDS, &curRc, sizeof(curRc)))) {
+            GetWindowRect(cur, &curRc);
+        }
+        if (curRc.right <= curRc.left || curRc.bottom <= curRc.top) continue;
+        for (int i = 0; i < 4; ++i) {
+            if (!covered[i] && PtInRect(&curRc, pts[i])) covered[i] = true;
+        }
+        // 底边贴靠区全部被遮挡，或中心与大半底边被遮挡时视为不可见
+        int botCov = (covered[1] ? 1 : 0) + (covered[2] ? 1 : 0) + (covered[3] ? 1 : 0);
+        if (botCov == 3 || (covered[0] && botCov >= 2)) return false;
+    }
+    return true;
+}
+
+HWND FindAnyVisibleExplorerWindow(bool requireUnoccluded = false) {
+    struct FindCtx { HWND found = nullptr; bool requireUnoccluded = false; } ctx{ nullptr, requireUnoccluded };
     EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<FindCtx*>(lp);
         if (IsWindowVisible(h) && !IsIconic(h) && IsExplorerWindow(h)) {
-            *reinterpret_cast<HWND*>(lp) = h;
-            return FALSE;
+            if (!c->requireUnoccluded || IsExplorerVisiblyUnoccluded(h)) {
+                c->found = h;
+                return FALSE;
+            }
         }
         return TRUE;
-    }, reinterpret_cast<LPARAM>(&found));
-    return found;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
 }
 
 void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
@@ -2642,20 +2697,20 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
         return;
     }
 
-    // 确定吸附宿主窗口：优先资源管理器；若设置窗口开启且无资源管理器则直接贴靠在设置窗口下方做实时预览
+    // 确定吸附宿主窗口：设置开启时仅吸附未被其他程序遮挡的可见资源管理器，否则直接贴靠在设置窗口下方保持实时预览
     HWND anchorHwnd = explorerHwnd;
     bool previewOnSettings = false;
-    if (!anchorHwnd || !IsWindow(anchorHwnd) || IsIconic(anchorHwnd)) {
-        if (settingsOpen) {
-            anchorHwnd = FindAnyVisibleExplorerWindow();
-            if (!anchorHwnd) {
-                anchorHwnd = g_app.hwndSettings;
-                previewOnSettings = true;
-            }
-        } else {
-            HideBarImmediate();
-            return;
+    if (settingsOpen) {
+        if (!anchorHwnd || !IsExplorerVisiblyUnoccluded(anchorHwnd)) {
+            anchorHwnd = FindAnyVisibleExplorerWindow(true);
         }
+        if (!anchorHwnd) {
+            anchorHwnd = g_app.hwndSettings;
+            previewOnSettings = true;
+        }
+    } else if (!anchorHwnd || !IsWindow(anchorHwnd) || IsIconic(anchorHwnd)) {
+        HideBarImmediate();
+        return;
     }
 
     float dpiScale = GetDpiScale(anchorHwnd);
@@ -2730,8 +2785,8 @@ void CheckActiveExplorerAndTabOnUiThread() {
         // 仅当本程序设置窗口/弹窗确实在前台时保持预览，最小化或切到其他应用则立即隐藏
         if (settingsActive) {
             explorerHwnd = g_app.targetExplorer.load();
-            if (!explorerHwnd || !IsWindow(explorerHwnd) || IsIconic(explorerHwnd)) {
-                explorerHwnd = FindAnyVisibleExplorerWindow();
+            if (!explorerHwnd || !IsExplorerVisiblyUnoccluded(explorerHwnd)) {
+                explorerHwnd = FindAnyVisibleExplorerWindow(true);
             }
         } else {
             explorerHwnd = g_app.targetExplorer.load();
@@ -3185,6 +3240,7 @@ void PaintBar(HWND hwnd) {
 // 辅助对话框：字体 / 颜色 / 图标文件选择
 // ----------------------------------------------------------------------------
 bool BrowseIconFile(HWND owner, std::wstring& outPath) {
+    ScopedSettingsModal modalGuard;
     wchar_t fileBuf[MAX_PATH] = {};
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -3198,6 +3254,7 @@ bool BrowseIconFile(HWND owner, std::wstring& outPath) {
 }
 
 bool PickFontDialog(HWND owner, std::wstring& ioFontName, int& ioFontSize) {
+    ScopedSettingsModal modalGuard;
     HDC hdc = GetDC(owner);
     int logPixY = hdc ? GetDeviceCaps(hdc, LOGPIXELSY) : 96;
     if (hdc) ReleaseDC(owner, hdc);
@@ -3221,6 +3278,7 @@ bool PickFontDialog(HWND owner, std::wstring& ioFontName, int& ioFontSize) {
 }
 
 bool PickColorDialog(HWND owner, COLORREF& ioColor) {
+    ScopedSettingsModal modalGuard;
     static COLORREF customColors[16] = {};
     CHOOSECOLORW cc{};
     cc.lStructSize  = sizeof(cc);
@@ -3276,17 +3334,90 @@ void MoveListViewItem(HWND hList, int fromIdx, int toIdx) {
 // ----------------------------------------------------------------------------
 // 可缩放 + 全暗黑统一皮肤 + 4分页 + 即时预览 + Per-Monitor DPI v2 设置窗口
 // ----------------------------------------------------------------------------
-void EnableAppDarkModeSupport(HWND hwnd, bool dark) {
+void EnableAppDarkModeSupport(HWND hwnd, bool dark, bool flushThemes = true) {
     HMODULE hUx = GetModuleHandleW(L"uxtheme.dll");
     if (!hUx) hUx = LoadLibraryW(L"uxtheme.dll");
     if (hUx) {
-        using SetPreferredAppModeFn = int(WINAPI*)(int);
+        using SetPreferredAppModeFn    = int(WINAPI*)(int);
         using AllowDarkModeForWindowFn = bool(WINAPI*)(HWND, bool);
-        auto setPref = reinterpret_cast<SetPreferredAppModeFn>(GetProcAddress(hUx, MAKEINTRESOURCEA(135)));
-        auto allowWin = reinterpret_cast<AllowDarkModeForWindowFn>(GetProcAddress(hUx, MAKEINTRESOURCEA(133)));
-        if (setPref) setPref(dark ? 2 : 3); // ForceDark : ForceLight
+        using FlushMenuThemesFn        = void(WINAPI*)();
+        auto setPref   = reinterpret_cast<SetPreferredAppModeFn>(GetProcAddress(hUx, MAKEINTRESOURCEA(135)));
+        auto allowWin  = reinterpret_cast<AllowDarkModeForWindowFn>(GetProcAddress(hUx, MAKEINTRESOURCEA(133)));
+        auto flushMenu = reinterpret_cast<FlushMenuThemesFn>(GetProcAddress(hUx, MAKEINTRESOURCEA(136)));
+        if (setPref && flushThemes) setPref(dark ? 2 : 3); // ForceDark : ForceLight
         if (allowWin && hwnd) allowWin(hwnd, dark);
+        if (flushMenu && flushThemes) flushMenu();
     }
+}
+
+LRESULT CALLBACK TabDarkSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_ERASEBKGND) {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        HBRUSH br = CreateSolidBrush(g_app.settingsIsDark ? RGB(28, 30, 36) : RGB(249, 250, 252));
+        FillRect(hdc, &rc, br);
+        DeleteObject(br);
+        return 1;
+    }
+    if (msg == WM_PAINT && g_app.settingsIsDark) {
+        // 先让 TabControl 触发 owner-draw 绘制标签页，再覆盖暗色页面底与边框消除浅色残留
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        HBRUSH bgBr = CreateSolidBrush(RGB(28, 30, 36));
+        FillRect(hdc, &rc, bgBr);
+        DeleteObject(bgBr);
+
+        RECT paneRc = rc;
+        TabCtrl_AdjustRect(hwnd, FALSE, &paneRc);
+        RECT borderRc{ rc.left, paneRc.top - 2, rc.right, rc.bottom };
+        HBRUSH paneBr = CreateSolidBrush(RGB(32, 35, 42));
+        FillRect(hdc, &borderRc, paneBr);
+        DeleteObject(paneBr);
+        HBRUSH frameBr = CreateSolidBrush(RGB(62, 68, 82));
+        FrameRect(hdc, &borderRc, frameBr);
+        DeleteObject(frameBr);
+
+        int count = TabCtrl_GetItemCount(hwnd);
+        int curSel = TabCtrl_GetCurSel(hwnd);
+        HFONT oldF = g_app.settingsUiFont ? static_cast<HFONT>(SelectObject(hdc, g_app.settingsUiFont)) : nullptr;
+        for (int i = 0; i < count; ++i) {
+            RECT itemRc{};
+            if (!TabCtrl_GetItemRect(hwnd, i, &itemRc)) continue;
+            bool selected = (i == curSel);
+            if (selected) itemRc.bottom += 2;
+            HBRUSH tabBr = CreateSolidBrush(selected ? RGB(48, 54, 66) : RGB(34, 37, 45));
+            FillRect(hdc, &itemRc, tabBr);
+            DeleteObject(tabBr);
+
+            HBRUSH tabEdge = CreateSolidBrush(RGB(62, 68, 82));
+            FrameRect(hdc, &itemRc, tabEdge);
+            DeleteObject(tabEdge);
+
+            if (selected) {
+                HBRUSH acc = CreateSolidBrush(RGB(76, 160, 255));
+                RECT ind{ itemRc.left + 1, itemRc.bottom - 3, itemRc.right - 1, itemRc.bottom };
+                FillRect(hdc, &ind, acc);
+                DeleteObject(acc);
+            }
+
+            wchar_t text[64] = {};
+            TCITEMW ti{};
+            ti.mask = TCIF_TEXT;
+            ti.pszText = text;
+            ti.cchTextMax = ARRAYSIZE(text);
+            TabCtrl_GetItem(hwnd, i, &ti);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, selected ? RGB(248, 250, 255) : RGB(172, 180, 196));
+            DrawTextW(hdc, text, -1, &itemRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        if (oldF) SelectObject(hdc, oldF);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
 void EnumInstalledFontNames(std::vector<std::wstring>& outFonts) {
@@ -3340,29 +3471,40 @@ void ApplySettingsWindowTheme(HWND hwnd, int themeMode) {
     bool dark = (themeMode == 0) ? g_app.cachedSysDark.load() : (themeMode == 2);
     g_app.settingsIsDark = dark;
 
-    EnableAppDarkModeSupport(hwnd, dark);
+    EnableAppDarkModeSupport(hwnd, dark, true);
     BOOL darkVal = dark ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd, kDwmUseImmersiveDarkMode, &darkVal, sizeof(darkVal));
 
     if (g_app.settingsBgBrush) DeleteObject(g_app.settingsBgBrush);
     if (g_app.settingsEdBrush) DeleteObject(g_app.settingsEdBrush);
-    g_app.settingsBgBrush = CreateSolidBrush(dark ? RGB(28, 30, 36) : RGB(249, 250, 252));
-    g_app.settingsEdBrush = CreateSolidBrush(dark ? RGB(42, 46, 54) : RGB(255, 255, 255));
+    g_app.settingsBgBrush = CreateSolidBrush(dark ? RGB(32, 35, 42) : RGB(249, 250, 252));
+    g_app.settingsEdBrush = CreateSolidBrush(dark ? RGB(44, 48, 58) : RGB(255, 255, 255));
 
-    // 遍历所有子控件应用原生 Windows 10/11 深色主题，消除浅色按钮/下拉框割裂感
+    // 遍历所有子控件应用深色主题 + 自绘按钮/标签栏，彻底消除浅色按钮与下拉框割裂感
     EnumChildWindows(hwnd, [](HWND child, LPARAM lp) -> BOOL {
         bool isDark = (lp != 0);
+        EnableAppDarkModeSupport(child, isDark, false);
         wchar_t cls[64] = {};
         GetClassNameW(child, cls, ARRAYSIZE(cls));
         if (_wcsicmp(cls, L"ComboBox") == 0) {
             SetWindowTheme(child, isDark ? L"DarkMode_CFD" : L"Explorer", nullptr);
+            COMBOBOXINFO cbi{ sizeof(cbi) };
+            if (GetComboBoxInfo(child, &cbi)) {
+                if (cbi.hwndItem) {
+                    EnableAppDarkModeSupport(cbi.hwndItem, isDark, false);
+                    SetWindowTheme(cbi.hwndItem, isDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+                }
+                if (cbi.hwndList) {
+                    EnableAppDarkModeSupport(cbi.hwndList, isDark, false);
+                    SetWindowTheme(cbi.hwndList, isDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+                }
+            }
         } else if (_wcsicmp(cls, L"Button") == 0) {
             LONG style = GetWindowLongW(child, GWL_STYLE);
             LONG btype = style & BS_TYPEMASK;
             if (btype == BS_GROUPBOX || btype == BS_AUTOCHECKBOX || btype == BS_CHECKBOX) {
-                // GroupBox / CheckBox 禁用浅色视觉样式文本色，改由 WM_CTLCOLORSTATIC/BTN 渲染深色文字
                 SetWindowTheme(child, isDark ? L"" : L"Explorer", isDark ? L"" : nullptr);
-            } else {
+            } else if (btype != BS_OWNERDRAW) {
                 SetWindowTheme(child, isDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
             }
         } else if (_wcsicmp(cls, L"Edit") == 0 || _wcsicmp(cls, L"SysListView32") == 0) {
@@ -3434,182 +3576,201 @@ void LayoutSettingsWindow(HWND hwnd) {
     GetClientRect(hwnd, &rc);
     int cw = rc.right - rc.left;
     int ch = rc.bottom - rc.top;
-    if (cw < 300 || ch < 280) return;
+    if (cw < 320 || ch < 300) return;
 
     float sc = GetDpiScale(hwnd);
     auto S = [&](int v) { return ScalePx(v, sc); };
 
-    const int pad     = S(12);
+    const int pad     = S(10);
     const int footerH = S(42);
     const int tabTop  = pad;
-    const int tabH    = std::max(S(330), ch - footerH - pad * 2);
+    const int tabW    = std::max(S(300), cw - pad * 2);
+    const int tabH    = std::max(S(240), ch - footerH - pad * 2);
 
-    HDWP hdwp = BeginDeferWindowPos(96);
-    auto mv = [&](int id, int x, int y, int w, int h) {
-        HWND c = GetDlgItem(hwnd, id);
-        if (!c) return;
-        int cwSafe = std::max(S(24), w);
-        int chSafe = std::max(S(18), h);
-        if (hdwp) hdwp = DeferWindowPos(hdwp, c, nullptr, x, y, cwSafe, chSafe, SWP_NOZORDER | SWP_NOACTIVATE);
-        else      SetWindowPos(c, nullptr, x, y, cwSafe, chSafe, SWP_NOZORDER | SWP_NOACTIVATE);
-    };
+    // 先定位 TabControl，再用 TabCtrl_AdjustRect 获取精确内页区域，杜绝任意拉伸时的边缘重叠
+    HWND hTab = GetDlgItem(hwnd, IDC_TAB_SETTINGS);
+    if (hTab) {
+        SetWindowPos(hTab, nullptr, pad, tabTop, tabW, tabH, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 
-    mv(IDC_TAB_SETTINGS, pad, tabTop, cw - pad * 2, tabH);
-
-    int px = pad + S(10);
-    int py = tabTop + S(30);
-    int pw = std::max(S(320), cw - pad * 2 - S(20));
-    int ph = std::max(S(290), tabH - S(38));
+    RECT pageRc{ pad, tabTop, pad + tabW, tabTop + tabH };
+    if (hTab) {
+        TabCtrl_AdjustRect(hTab, FALSE, &pageRc);
+    } else {
+        pageRc.top += S(28);
+    }
+    int px = pageRc.left + S(8);
+    int py = pageRc.top  + S(6);
+    int pw = std::max(S(260), static_cast<int>(pageRc.right - pageRc.left) - S(16));
+    int ph = std::max(S(220), static_cast<int>(pageRc.bottom - pageRc.top) - S(12));
     int ix = px + S(12);
-    int iw = std::max(S(280), pw - S(24));
+    int iw = std::max(S(230), pw - S(24));
     int halfGap = S(14);
     int halfW   = (iw - halfGap) / 2;
     int col2X   = ix + halfW + halfGap;
     int col2W   = iw - halfW - halfGap;
 
-    // ---------- Tab 0: 外观与字体 ----------
-    int hApp  = S(234);
-    int hFont = std::max(S(124), ph - hApp - S(8));
+    HDWP hdwp = BeginDeferWindowPos(96);
+    auto mv = [&](int id, int x, int y, int w, int h) {
+        HWND c = GetDlgItem(hwnd, id);
+        if (!c) return;
+        int cwSafe = std::max(S(18), w);
+        int chSafe = std::max(S(18), h);
+        if (hdwp) hdwp = DeferWindowPos(hdwp, c, nullptr, x, y, cwSafe, chSafe, SWP_NOZORDER | SWP_NOACTIVATE);
+        else      SetWindowPos(c, nullptr, x, y, cwSafe, chSafe, SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+
+    // ---------- Tab 0: 外观与字体（严格约束 yApp + hApp + gap + hFont == py + ph）----------
+    int gapY  = S(8);
+    int hApp  = std::min(S(214), std::max(S(198), ph - S(112) - gapY));
+    int hFont = std::max(S(104), ph - hApp - gapY);
     int yApp  = py;
-    int yFont = yApp + hApp + S(8);
+    int yFont = yApp + hApp + gapY;
 
     mv(IDC_GRP_APPEARANCE, px, yApp, pw, hApp);
-    int r1 = yApp + S(22);
-    mv(IDC_LBL_STYLE,       ix, r1 + S(3), S(50), S(18));
-    mv(IDC_COMBO_BAR_STYLE, ix + S(52), r1, halfW - S(52), S(140));
-    mv(IDC_LBL_THEME,       col2X, r1 + S(3), S(50), S(18));
-    mv(IDC_COMBO_THEME,     col2X + S(52), r1, col2W - S(52), S(160));
+    int r1 = yApp + S(20);
+    mv(IDC_LBL_STYLE,       ix, r1 + S(3), S(48), S(18));
+    mv(IDC_COMBO_BAR_STYLE, ix + S(50), r1, halfW - S(50), S(140));
+    mv(IDC_LBL_THEME,       col2X, r1 + S(3), S(48), S(18));
+    mv(IDC_COMBO_THEME,     col2X + S(50), r1, col2W - S(50), S(160));
 
-    int r2 = yApp + S(50);
-    int btnPairW = S(124);
-    mv(IDC_LBL_BG,             ix, r2 + S(3), S(50), S(18));
-    mv(IDC_COMBO_BG_MODE,      ix + S(52), r2, std::max(S(70), iw - S(52) - btnPairW - S(8)), S(140));
+    int r2 = yApp + S(47);
+    int btnPairW = S(122);
+    mv(IDC_LBL_BG,             ix, r2 + S(3), S(48), S(18));
+    mv(IDC_COMBO_BG_MODE,      ix + S(50), r2, std::max(S(60), iw - S(50) - btnPairW - S(8)), S(140));
     mv(IDC_BTN_PICK_BG_COLOR,  ix + iw - btnPairW, r2 - 1, S(58), S(23));
     mv(IDC_BTN_PICK_TXT_COLOR, ix + iw - S(58),    r2 - 1, S(58), S(23));
 
-    int r3 = yApp + S(78);
-    int monoBtnW = (halfW - S(62) - S(6)) / 2;
+    int r3 = yApp + S(74);
+    int monoBtnW = std::max(S(50), (halfW - S(62) - S(6)) / 2);
     mv(IDC_LBL_MONO,           ix, r3 + S(3), S(60), S(18));
     mv(IDC_BTN_PICK_DIR_MONO,  ix + S(62), r3 - 1, monoBtnW, S(23));
-    mv(IDC_BTN_PICK_FILE_MONO, ix + S(62) + monoBtnW + S(6), r3 - 1, halfW - S(62) - monoBtnW - S(6), S(23));
+    mv(IDC_BTN_PICK_FILE_MONO, ix + S(62) + monoBtnW + S(6), r3 - 1, std::max(S(50), halfW - S(62) - monoBtnW - S(6)), S(23));
     mv(IDC_LBL_SEG_LABEL,      col2X, r3 + S(3), S(60), S(18));
-    mv(IDC_COMBO_SEG_LABEL,    col2X + S(62), r3, col2W - S(62), S(140));
+    mv(IDC_COMBO_SEG_LABEL,    col2X + S(62), r3, std::max(S(60), col2W - S(62)), S(140));
 
-    int r4 = yApp + S(108);
-    int numW = S(56);
+    int r4 = yApp + S(101);
+    int numW = S(52);
     mv(IDC_LBL_HEIGHT,   ix, r4 + S(3), halfW - numW - S(6), S(18));
-    mv(IDC_EDIT_HEIGHT,  ix + halfW - numW, r4, numW, S(22));
+    mv(IDC_EDIT_HEIGHT,  ix + halfW - numW, r4, numW, S(21));
     mv(IDC_LBL_OPACITY,  col2X, r4 + S(3), col2W - numW - S(6), S(18));
-    mv(IDC_EDIT_OPACITY, col2X + col2W - numW, r4, numW, S(22));
+    mv(IDC_EDIT_OPACITY, col2X + col2W - numW, r4, numW, S(21));
 
-    int r5 = yApp + S(136);
+    int r5 = yApp + S(128);
     mv(IDC_LBL_RADIUS,   ix, r5 + S(3), halfW - numW - S(6), S(18));
-    mv(IDC_EDIT_RADIUS,  ix + halfW - numW, r5, numW, S(22));
+    mv(IDC_EDIT_RADIUS,  ix + halfW - numW, r5, numW, S(21));
     mv(IDC_LBL_GAP,      col2X, r5 + S(3), col2W - numW - S(6), S(18));
-    mv(IDC_EDIT_SEG_GAP, col2X + col2W - numW, r5, numW, S(22));
+    mv(IDC_EDIT_SEG_GAP, col2X + col2W - numW, r5, numW, S(21));
 
-    int r6 = yApp + S(166);
-    mv(IDC_CHK_SHOW_BORDER, ix, r6, iw, S(20));
+    int r6 = yApp + S(155);
+    mv(IDC_CHK_SHOW_BORDER, ix, r6, iw, S(19));
 
-    int r7 = yApp + S(192);
-    mv(IDC_LBL_IDLE,        ix, r7 + S(3), S(64), S(18));
-    mv(IDC_EDIT_IDLE_TITLE, ix + S(68), r7, iw - S(68), S(22));
+    int r7 = yApp + S(180);
+    mv(IDC_LBL_IDLE,        ix, r7 + S(3), S(62), S(18));
+    mv(IDC_EDIT_IDLE_TITLE, ix + S(66), r7, iw - S(66), S(21));
 
     mv(IDC_GRP_FONT, px, yFont, pw, hFont);
-    int f1 = yFont + S(22);
-    mv(IDC_LBL_FONT_CN,      ix, f1 + S(3), S(64), S(18));
-    mv(IDC_COMBO_FONT_CN,    ix + S(68), f1, iw - S(68) - S(66), S(200));
-    mv(IDC_BTN_PICK_FONT_CN, ix + iw - S(60), f1 - 1, S(60), S(23));
+    int f1 = yFont + S(20);
+    mv(IDC_LBL_FONT_CN,      ix, f1 + S(3), S(62), S(18));
+    mv(IDC_COMBO_FONT_CN,    ix + S(66), f1, std::max(S(80), iw - S(66) - S(66)), S(200));
+    mv(IDC_BTN_PICK_FONT_CN, ix + iw - S(58), f1 - 1, S(58), S(23));
 
-    int f2 = yFont + S(50);
-    mv(IDC_LBL_FONT_EN,      ix, f2 + S(3), S(64), S(18));
-    mv(IDC_COMBO_FONT_EN,    ix + S(68), f2, iw - S(68) - S(66), S(200));
-    mv(IDC_BTN_PICK_FONT_EN, ix + iw - S(60), f2 - 1, S(60), S(23));
+    int f2 = yFont + S(48);
+    mv(IDC_LBL_FONT_EN,      ix, f2 + S(3), S(62), S(18));
+    mv(IDC_COMBO_FONT_EN,    ix + S(66), f2, std::max(S(80), iw - S(66) - S(66)), S(200));
+    mv(IDC_BTN_PICK_FONT_EN, ix + iw - S(58), f2 - 1, S(58), S(23));
 
-    int f3 = yFont + S(80);
-    mv(IDC_LBL_FONT_SIZE,    ix, f3 + S(3), S(64), S(18));
-    mv(IDC_EDIT_FONT_SIZE,   ix + S(68), f3, S(54), S(22));
-    mv(IDC_LBL_LABEL_W,      col2X, f3 + S(3), S(60), S(18));
-    mv(IDC_COMBO_LABEL_MODE, col2X + S(62), f3, std::max(S(70), col2W - S(62) - S(78)), S(110));
-    mv(IDC_EDIT_LABEL_WIDTH, col2X + col2W - S(72), f3, S(48), S(22));
-    mv(IDC_LBL_LABEL_PX,     col2X + col2W - S(20), f3 + S(3), S(20), S(18));
+    int f3 = yFont + S(76);
+    int lblPxW   = S(18);
+    int lblEditW = S(44);
+    int lblCapW  = S(56);
+    int lblCombW = std::max(S(48), col2W - lblCapW - lblEditW - lblPxW - S(10));
+    mv(IDC_LBL_FONT_SIZE,    ix, f3 + S(3), S(62), S(18));
+    mv(IDC_EDIT_FONT_SIZE,   ix + S(66), f3, S(52), S(21));
+    mv(IDC_LBL_LABEL_W,      col2X, f3 + S(3), lblCapW, S(18));
+    mv(IDC_COMBO_LABEL_MODE, col2X + lblCapW + S(2), f3, lblCombW, S(110));
+    mv(IDC_EDIT_LABEL_WIDTH, col2X + col2W - lblPxW - lblEditW - S(2), f3, lblEditW, S(21));
+    mv(IDC_LBL_LABEL_PX,     col2X + col2W - lblPxW, f3 + S(3), lblPxW, S(18));
 
-    // ---------- Tab 1: 交互与过滤 ----------
-    int hDock = S(156);
-    int hFilt = std::max(S(198), ph - hDock - S(8));
+    // ---------- Tab 1: 交互与过滤（严格约束 yDock + hDock + gapY + hFilt == py + ph）----------
+    int hDock = S(112);
+    int hFilt = std::max(S(170), ph - hDock - gapY);
     int yDock = py;
-    int yFilt = yDock + hDock + S(8);
+    int yFilt = yDock + hDock + gapY;
 
     mv(IDC_GRP_DOCK_SYS, px, yDock, pw, hDock);
-    int d1 = yDock + S(22);
-    mv(IDC_LBL_DOCK,          ix, d1 + S(3), S(62), S(18));
-    mv(IDC_COMBO_BOTTOM_DOCK, ix + S(64), d1, halfW - S(64), S(110));
-    mv(IDC_LBL_SET_THEME,     col2X, d1 + S(3), S(62), S(18));
-    mv(IDC_COMBO_SET_THEME,   col2X + S(64), d1, col2W - S(64), S(110));
+    int d1 = yDock + S(20);
+    mv(IDC_LBL_DOCK,          ix, d1 + S(3), S(60), S(18));
+    mv(IDC_COMBO_BOTTOM_DOCK, ix + S(62), d1, halfW - S(62), S(110));
+    mv(IDC_LBL_SET_THEME,     col2X, d1 + S(3), S(60), S(18));
+    mv(IDC_COMBO_SET_THEME,   col2X + S(62), d1, col2W - S(62), S(110));
 
-    int d2 = yDock + S(52);
-    mv(IDC_LBL_LCLICK,        ix, d2 + S(3), S(62), S(18));
-    mv(IDC_COMBO_LCLICK_MODE, ix + S(64), d2, halfW - S(64), S(160));
-    mv(IDC_LBL_MCLICK,        col2X, d2 + S(3), S(62), S(18));
-    mv(IDC_COMBO_MCLICK_MODE, col2X + S(64), d2, col2W - S(64), S(160));
+    int d2 = yDock + S(49);
+    mv(IDC_LBL_LCLICK,        ix, d2 + S(3), S(60), S(18));
+    mv(IDC_COMBO_LCLICK_MODE, ix + S(62), d2, halfW - S(62), S(160));
+    mv(IDC_LBL_MCLICK,        col2X, d2 + S(3), S(60), S(18));
+    mv(IDC_COMBO_MCLICK_MODE, col2X + S(62), d2, col2W - S(62), S(160));
 
-    int d3 = yDock + S(82);
-    mv(IDC_LBL_RCLICK,        ix, d3 + S(3), S(62), S(18));
-    mv(IDC_COMBO_RCLICK_MODE, ix + S(64), d3, halfW - S(64), S(160));
+    int d3 = yDock + S(78);
+    mv(IDC_LBL_RCLICK,        ix, d3 + S(3), S(60), S(18));
+    mv(IDC_COMBO_RCLICK_MODE, ix + S(62), d3, halfW - S(62), S(160));
     mv(IDC_CHK_AUTO_START,    col2X, d3 + S(2), col2W, S(20));
 
     mv(IDC_GRP_FILTER, px, yFilt, pw, hFilt);
-    int g1 = yFilt + S(22);
-    mv(IDC_CHK_IGN_HIDDEN,    ix, g1, halfW, S(20));
-    mv(IDC_CHK_IGN_SYSTEM,    col2X, g1, col2W, S(20));
+    int g1 = yFilt + S(20);
+    mv(IDC_CHK_IGN_HIDDEN,    ix, g1, halfW, S(19));
+    mv(IDC_CHK_IGN_SYSTEM,    col2X, g1, col2W, S(19));
 
-    int g2 = yFilt + S(48);
-    mv(IDC_LBL_IGN_PRESET,    ix, g2 + S(3), S(62), S(18));
-    mv(IDC_COMBO_IGN_PRESET,  ix + S(64), g2, std::max(S(120), iw - S(64) - S(76)), S(160));
+    int g2 = yFilt + S(46);
+    mv(IDC_LBL_IGN_PRESET,    ix, g2 + S(3), S(60), S(18));
+    mv(IDC_COMBO_IGN_PRESET,  ix + S(62), g2, std::max(S(100), iw - S(62) - S(76)), S(160));
     mv(IDC_BTN_ADD_PRESET,    ix + iw - S(70), g2 - 1, S(70), S(23));
 
-    int g3 = yFilt + S(78);
+    int g3 = yFilt + S(74);
     mv(IDC_LBL_IGNORE_PATHS,  ix, g3, iw, S(18));
-    int editH = std::max(S(46), hFilt - S(164));
-    mv(IDC_EDIT_IGNORE_PATHS, ix, g3 + S(20), iw, editH);
+    int btnIgnY = yFilt + hFilt - S(52);
+    int editTop = g3 + S(20);
+    int editH   = std::max(S(36), btnIgnY - editTop - S(6));
+    mv(IDC_EDIT_IGNORE_PATHS, ix, editTop, iw, editH);
 
-    int btnIgnY = yFilt + hFilt - S(58);
-    mv(IDC_BTN_ADD_CUR_IGN,   ix, btnIgnY, S(120), S(24));
-    mv(IDC_BTN_CLEAR_IGN,     ix + S(128), btnIgnY, S(76), S(24));
-    mv(IDC_LBL_IGNORE_HINT,   ix, yFilt + hFilt - S(28), iw, S(18));
+    mv(IDC_BTN_ADD_CUR_IGN,   ix, btnIgnY, S(118), S(24));
+    mv(IDC_BTN_CLEAR_IGN,     ix + S(126), btnIgnY, S(74), S(24));
+    mv(IDC_LBL_IGNORE_HINT,   ix, yFilt + hFilt - S(24), iw, S(18));
 
     // ---------- Tab 2: 选中属性栏 ----------
     mv(IDC_GRP_PROPS,       px, py, pw, ph);
-    mv(IDC_CHK_FILE_INFO,   ix, py + S(24), halfW, S(20));
-    mv(IDC_CHK_FOLDER_INFO, col2X, py + S(24), col2W, S(20));
-    mv(IDC_LBL_PROP_HINT,   ix, py + S(52), iw, S(18));
-    mv(IDC_LIST_PROP_ORDER, ix, py + S(74), iw, std::max(S(140), ph - S(88)));
+    mv(IDC_CHK_FILE_INFO,   ix, py + S(22), halfW, S(20));
+    mv(IDC_CHK_FOLDER_INFO, col2X, py + S(22), col2W, S(20));
+    mv(IDC_LBL_PROP_HINT,   ix, py + S(48), iw, S(18));
+    mv(IDC_LIST_PROP_ORDER, ix, py + S(70), iw, std::max(S(120), ph - S(82)));
 
     // ---------- Tab 3: 图标与维护 ----------
-    int hIcons = S(210);
-    int hMaint = std::max(S(96), ph - hIcons - S(8));
+    int hIcons = S(202);
+    int hMaint = std::max(S(74), ph - hIcons - gapY);
     int yIcons = py;
-    int yMaint = yIcons + hIcons + S(8);
+    int yMaint = yIcons + hIcons + gapY;
 
     mv(IDC_GRP_ICONS, px, yIcons, pw, hIcons);
     for (int i = 0; i < 6; ++i) {
-        int ry = yIcons + S(24) + i * S(29);
-        mv(IDC_LBL_ICON_0 + i,     ix, ry + S(3), S(68), S(18));
-        mv(IDC_EDIT_ICON_APP + i,  ix + S(72), ry, std::max(S(90), iw - S(72) - S(64)), S(22));
+        int ry = yIcons + S(22) + i * S(28);
+        mv(IDC_LBL_ICON_0 + i,     ix, ry + S(3), S(66), S(18));
+        mv(IDC_EDIT_ICON_APP + i,  ix + S(70), ry, std::max(S(80), iw - S(70) - S(64)), S(21));
         mv(IDC_BTN_BROWSE_APP + i, ix + iw - S(58), ry - 1, S(58), S(23));
     }
 
     mv(IDC_GRP_MAINT, px, yMaint, pw, hMaint);
-    int mBtnW = std::min(S(116), (iw - S(24)) / 4);
-    int mBtnY = yMaint + S(32);
-    mv(IDC_BTN_IMPORT_CFG, ix, mBtnY, mBtnW, S(28));
-    mv(IDC_BTN_EXPORT_CFG, ix + (mBtnW + S(8)), mBtnY, mBtnW, S(28));
-    mv(IDC_BTN_RESET,      ix + (mBtnW + S(8)) * 2, mBtnY, mBtnW, S(28));
-    mv(IDC_BTN_OPEN_LOGS,  ix + (mBtnW + S(8)) * 3, mBtnY, mBtnW, S(28));
+    int mBtnW = std::min(S(116), std::max(S(64), (iw - S(24)) / 4));
+    int mBtnH = S(28);
+    int mBtnY = yMaint + std::max(S(24), (hMaint - mBtnH + S(10)) / 2);
+    mv(IDC_BTN_IMPORT_CFG, ix, mBtnY, mBtnW, mBtnH);
+    mv(IDC_BTN_EXPORT_CFG, ix + (mBtnW + S(8)), mBtnY, mBtnW, mBtnH);
+    mv(IDC_BTN_RESET,      ix + (mBtnW + S(8)) * 2, mBtnY, mBtnW, mBtnH);
+    mv(IDC_BTN_OPEN_LOGS,  ix + (mBtnW + S(8)) * 3, mBtnY, mBtnW, mBtnH);
 
     // ---------- 底部固定操作栏 ----------
     int fy = ch - footerH + S(6);
-    mv(IDC_LBL_LIVE_HINT, pad, fy + S(7), S(200), S(18));
+    int hintW = std::max(S(120), cw - pad * 2 - S(206));
+    mv(IDC_LBL_LIVE_HINT, pad, fy + S(7), hintW, S(18));
     mv(IDC_BTN_CANCEL,    cw - pad - S(84),  fy, S(84),  S(30));
     mv(IDC_BTN_SAVE,      cw - pad - S(198), fy, S(106), S(30));
 
@@ -3800,15 +3961,24 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             g_app.settingsSaved = false;
 
             auto addCtrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
-                HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+                DWORD finalStyle = style;
+                // 所有普通命令按钮统一使用 BS_OWNERDRAW，在深色/浅色主题下均由 WM_DRAWITEM 精确绘制
+                if (_wcsicmp(cls, L"BUTTON") == 0) {
+                    DWORD btype = style & BS_TYPEMASK;
+                    if (btype == BS_PUSHBUTTON || btype == BS_DEFPUSHBUTTON) {
+                        finalStyle = (style & ~BS_TYPEMASK) | BS_OWNERDRAW;
+                    }
+                }
+                HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | finalStyle,
                                          0, 0, 80, 22, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                                          g_app.hInstance, nullptr);
                 SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.settingsUiFont), TRUE);
                 return c;
             };
 
-            // Owner-draw TabControl 支持深色/浅色主题完全统一
+            // Owner-draw + Subclass TabControl，彻底消除深色模式下标签栏与页面底色浅灰残留
             HWND hTab = addCtrl(WC_TABCONTROLW, L"", WS_CLIPSIBLINGS | TCS_OWNERDRAWFIXED, IDC_TAB_SETTINGS);
+            SetWindowSubclass(hTab, TabDarkSubclassProc, 1, 0);
             const wchar_t* kTabTitles[4] = { L"外观与字体", L"交互与过滤", L"选中属性栏", L"图标与维护" };
             for (int i = 0; i < 4; ++i) {
                 TCITEMW ti{};
@@ -3997,8 +4167,57 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
         case WM_DRAWITEM: {
             auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
-            if (dis && dis->CtlID == IDC_TAB_SETTINGS) {
-                bool dark = g_app.settingsIsDark;
+            if (!dis) break;
+            bool dark = g_app.settingsIsDark;
+
+            if (dis->CtlType == ODT_BUTTON) {
+                bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
+                bool focused  = (dis->itemState & ODS_FOCUS) != 0;
+                bool isPrimary = (dis->CtlID == IDC_BTN_SAVE);
+
+                COLORREF bg{}, border{}, fg{};
+                if (isPrimary) {
+                    bg     = pressed ? RGB(20, 95, 196) : (dark ? RGB(42, 128, 235) : RGB(26, 115, 232));
+                    border = dark ? RGB(86, 162, 255) : RGB(20, 95, 196);
+                    fg     = RGB(255, 255, 255);
+                } else if (dark) {
+                    bg     = pressed ? RGB(66, 72, 86) : RGB(48, 53, 64);
+                    border = focused ? RGB(86, 162, 255) : RGB(76, 83, 98);
+                    fg     = RGB(240, 243, 248);
+                } else {
+                    bg     = pressed ? RGB(226, 232, 242) : RGB(255, 255, 255);
+                    border = focused ? RGB(26, 115, 232) : RGB(196, 204, 218);
+                    fg     = RGB(28, 32, 40);
+                }
+
+                // 先用父背景色擦除圆角外缘，再绘制圆角按钮与居中文字
+                HBRUSH outerBr = g_app.settingsBgBrush ? g_app.settingsBgBrush : CreateSolidBrush(dark ? RGB(32, 35, 42) : RGB(249, 250, 252));
+                FillRect(dis->hDC, &dis->rcItem, outerBr);
+                if (!g_app.settingsBgBrush) DeleteObject(outerBr);
+
+                HBRUSH fillBr = CreateSolidBrush(bg);
+                HPEN   pen    = CreatePen(PS_SOLID, 1, border);
+                HGDIOBJ oldBr  = SelectObject(dis->hDC, fillBr);
+                HGDIOBJ oldPen = SelectObject(dis->hDC, pen);
+                RoundRect(dis->hDC, dis->rcItem.left, dis->rcItem.top, dis->rcItem.right, dis->rcItem.bottom, 6, 6);
+                SelectObject(dis->hDC, oldPen);
+                SelectObject(dis->hDC, oldBr);
+                DeleteObject(pen);
+                DeleteObject(fillBr);
+
+                wchar_t btnText[128] = {};
+                GetWindowTextW(dis->hwndItem, btnText, ARRAYSIZE(btnText));
+                HFONT oldF = g_app.settingsUiFont ? static_cast<HFONT>(SelectObject(dis->hDC, g_app.settingsUiFont)) : nullptr;
+                SetBkMode(dis->hDC, TRANSPARENT);
+                SetTextColor(dis->hDC, fg);
+                RECT txtRc = dis->rcItem;
+                if (pressed) OffsetRect(&txtRc, 0, 1);
+                DrawTextW(dis->hDC, btnText, -1, &txtRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if (oldF) SelectObject(dis->hDC, oldF);
+                return TRUE;
+            }
+
+            if (dis->CtlID == IDC_TAB_SETTINGS) {
                 bool selected = (dis->itemState & ODS_SELECTED) != 0;
                 COLORREF bg = selected
                     ? (dark ? RGB(48, 54, 66) : RGB(255, 255, 255))
@@ -4033,11 +4252,29 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             break;
         }
 
+        case WM_ACTIVATEAPP:
+            if (wParam == FALSE && !g_app.settingsModalOpen && IsWindowVisible(hwnd)) {
+                ShowWindow(hwnd, SW_HIDE);
+                CheckActiveExplorerAndTabOnUiThread();
+            }
+            return 0;
+
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE && !g_app.settingsModalOpen && IsWindowVisible(hwnd)) {
+                HWND newFg = reinterpret_cast<HWND>(lParam);
+                if (!newFg) newFg = GetForegroundWindow();
+                if (!IsOwnAppWindowOrOwnedDialog(newFg)) {
+                    ShowWindow(hwnd, SW_HIDE);
+                    CheckActiveExplorerAndTabOnUiThread();
+                }
+            }
+            return 0;
+
         case WM_GETMINMAXINFO: {
             float sc = GetDpiScale(hwnd);
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = ScalePx(520, sc);
-            mmi->ptMinTrackSize.y = ScalePx(440, sc);
+            mmi->ptMinTrackSize.x = ScalePx(580, sc);
+            mmi->ptMinTrackSize.y = ScalePx(495, sc);
             return 0;
         }
 
@@ -4084,7 +4321,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (g_app.settingsIsDark && g_app.settingsBgBrush) {
                 HDC hdc = reinterpret_cast<HDC>(wParam);
                 SetTextColor(hdc, RGB(238, 240, 246));
-                SetBkColor(hdc, RGB(28, 30, 36));
+                SetBkColor(hdc, RGB(32, 35, 42));
                 return reinterpret_cast<LRESULT>(g_app.settingsBgBrush);
             }
             break;
@@ -4094,7 +4331,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (g_app.settingsIsDark && g_app.settingsEdBrush) {
                 HDC hdc = reinterpret_cast<HDC>(wParam);
                 SetTextColor(hdc, RGB(238, 240, 246));
-                SetBkColor(hdc, RGB(42, 46, 54));
+                SetBkColor(hdc, RGB(44, 48, 58));
                 return reinterpret_cast<LRESULT>(g_app.settingsEdBrush);
             }
             break;
@@ -4234,6 +4471,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 ApplySettingsWindowTheme(hwnd, def.settingsTheme);
                 ApplySettingsLive(def, false);
             } else if (id == IDC_BTN_EXPORT_CFG) {
+                ScopedSettingsModal modalGuard;
                 wchar_t pathBuf[MAX_PATH] = L"FolderSizeBar_preset.ini";
                 OPENFILENAMEW ofn{};
                 ofn.lStructSize = sizeof(ofn);
@@ -4248,6 +4486,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     MessageBoxW(hwnd, L"配置已导出。", L"FolderSizeBar", MB_OK | MB_ICONINFORMATION);
                 }
             } else if (id == IDC_BTN_IMPORT_CFG) {
+                ScopedSettingsModal modalGuard;
                 wchar_t pathBuf[MAX_PATH] = {};
                 OPENFILENAMEW ofn{};
                 ofn.lStructSize = sizeof(ofn);
@@ -4291,7 +4530,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
 
-        case WM_DESTROY:
+        case WM_DESTROY: {
+            HWND hTab = GetDlgItem(hwnd, IDC_TAB_SETTINGS);
+            if (hTab) RemoveWindowSubclass(hTab, TabDarkSubclassProc, 1);
             g_app.dragPropIndex = -1;
             g_app.hwndSettings  = nullptr;
             if (g_app.settingsBgBrush) { DeleteObject(g_app.settingsBgBrush); g_app.settingsBgBrush = nullptr; }
@@ -4299,6 +4540,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (g_app.settingsUiFont)  { DeleteObject(g_app.settingsUiFont);  g_app.settingsUiFont  = nullptr; }
             CheckActiveExplorerAndTabOnUiThread();
             return 0;
+        }
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -4306,7 +4548,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 void OpenSettingsWindow() {
     if (g_app.hwndSettings && IsWindow(g_app.hwndSettings)) {
         if (IsIconic(g_app.hwndSettings)) ShowWindow(g_app.hwndSettings, SW_RESTORE);
+        else if (!IsWindowVisible(g_app.hwndSettings)) ShowWindow(g_app.hwndSettings, SW_SHOW);
         SetForegroundWindow(g_app.hwndSettings);
+        CheckActiveExplorerAndTabOnUiThread();
         return;
     }
 
@@ -4318,19 +4562,19 @@ void OpenSettingsWindow() {
         wc.hInstance = g_app.hInstance;
         wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = L"FolderSizeBarSettingsClassV23";
+        wc.lpszClassName = L"FolderSizeBarSettingsClassV24";
         RegisterClassExW(&wc);
         clsRegistered = true;
     }
 
-    int baseW = 620, baseH = 510;
+    int baseW = 640, baseH = 520;
     {
         std::shared_lock lock(g_app.settingsMutex);
-        baseW = std::max(520, g_app.settings.settingsWinW);
-        baseH = std::max(440, g_app.settings.settingsWinH);
+        baseW = std::max(580, g_app.settings.settingsWinW);
+        baseH = std::max(495, g_app.settings.settingsWinH);
     }
     HWND refWin = g_app.targetExplorer.load();
-    if (!refWin || !IsWindow(refWin)) refWin = FindAnyVisibleExplorerWindow();
+    if (!refWin || !IsWindow(refWin)) refWin = FindAnyVisibleExplorerWindow(false);
     float sc = refWin ? GetDpiScale(refWin) : 1.0f;
     int winW = ScalePx(baseW, sc);
     int winH = ScalePx(baseH, sc);
@@ -4338,8 +4582,8 @@ void OpenSettingsWindow() {
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
     g_app.hwndSettings = CreateWindowExW(
-        WS_EX_TOPMOST,
-        L"FolderSizeBarSettingsClassV23",
+        0,
+        L"FolderSizeBarSettingsClassV24",
         L"FolderSizeBar 设置",
         WS_OVERLAPPEDWINDOW,
         std::max(20, (sw - winW) / 2), std::max(20, (sh - winH) / 2), winW, winH,
