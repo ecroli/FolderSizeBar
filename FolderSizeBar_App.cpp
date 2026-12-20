@@ -196,6 +196,282 @@ constexpr int  IDC_CHK_IGN_SYSTEM    = 3066;
 constexpr int  IDC_COMBO_IGN_PRESET  = 3067;
 constexpr int  IDC_BTN_ADD_PRESET    = 3068;
 constexpr int  IDC_LBL_IGN_PRESET    = 3236;
+constexpr int  IDC_COMBO_LANG        = 3069;
+constexpr int  IDC_LBL_LANG          = 3237;
+
+
+// ----------------------------------------------------------------------------
+// 多语言国际化引擎 (0=English 默认, 1=简体中文, 2=繁體中文, 3=日本語, 4=한국어, 5=Español)
+// ----------------------------------------------------------------------------
+constexpr int kUiLangCount = 6;
+static std::atomic<int> g_uiLang{ 0 };
+
+enum class UiStr : int {
+    PropSize = 0, PropType, PropModified, PropCreated, PropAttrs, PropPath, PropUnknown,
+    DefaultIdleTitle, ShortIdleTitle,
+    FolderWord, FileWord, AttrReadOnly, AttrHidden, AttrSystem, AttrNormal,
+    TrayActive, TrayScanning, TrayIdle, TrayFileProp, TrayError, TrayInitTip,
+    PopupTitlePrefix, PopupTabItems, PopupTabCategory, PopupTabExt, PopupTabTopFiles,
+    PopupKeyHint, PopupEmpty, PopupWindowTitle,
+    PrefixDir, PrefixFile, PrefixFolder,
+    MenuViewRatio, MenuOpenFolder, MenuOpenFile, MenuLocate, MenuCopyPath, MenuProps, MenuNativeShell,
+    MenuRefreshDrive, MenuIgnoreCurDir, MenuSettings, MenuToggleBar, MenuExportDiag, MenuExit,
+    BadgeDirProp, BadgeFileProp,
+    PropSepSize, PropSepSizePending, PropSepType, PropSepModified, PropSepCreated, PropSepAttrs, PropSepPath,
+    BarIndexing, BarDirTotal, BarTipTotal, BarNonNtfs, BarNonNtfsTip, BarOthers,
+    TipSizeLabel, TipDirHint, TipFileHint,
+    FilterIcons, FilterIni, MsgConfigExported,
+    SettingsTitle,
+    TabAppearance, TabInteraction, TabProps, TabIcons,
+    GrpAppearance, GrpFont, GrpDockSys, GrpFilter, GrpProps, GrpIcons, GrpMaint,
+    LblStyle, StyleFlat, StyleGradient, StylePill, StyleOutline,
+    LblTheme, ThemeRainbow, ThemeMorandi, ThemeBiz, ThemeNeon, ThemeMono,
+    LblBg, BgFollowSys, BgLight, BgDark, BgCustom, BtnBgColor, BtnTextColor,
+    LblMono, BtnDirColor, BtnFileColor,
+    LblSegLabel, SegNamePct, SegNameSize, SegSizePct, SegNameOnly,
+    LblHeight, LblOpacity, LblRadius, LblGap, ChkShowBorder, LblIdleTitle,
+    LblFontCN, LblFontEN, BtnPickFont, LblFontSize, LblLabelWidth, LblModeAuto, LblModeFixed,
+    LblDock, DockInner, DockOuter, LblSetTheme, LblLang,
+    LblLClick, LblMClick, LblRClick,
+    ActOpen, ActRatioPopup, ActQuickMenu, ActNativeMenu, ActCopyPath, ActLocate, ActNone,
+    ChkAutoStart, ChkIgnHidden, ChkIgnSystem, LblIgnPreset, BtnAddPreset,
+    PresetSys, PresetDev, PresetTemp, PresetProg, PresetHidden,
+    LblIgnorePaths, BtnAddCurIgn, BtnClearIgn, LblIgnoreHint,
+    ChkFileInfo, ChkFolderInfo, LblPropHint,
+    LblIcon0, LblIcon1, LblIcon2, LblIcon3, LblIcon4, LblIcon5, BtnBrowse,
+    BtnImportCfg, BtnExportCfg, BtnReset, BtnOpenLogs,
+    LblLiveHint, BtnSaveClose, BtnCancel,
+    CatVideo, CatImage, CatAudio, CatArchive, CatSystem, CatDoc, CatCode, CatOther, CatNoExt,
+    Count
+};
+
+static const wchar_t* kUiTable[][kUiLangCount] = {
+    // Prop fields
+    { L"Size", L"大小", L"大小", L"サイズ", L"크기", L"Tamaño" },
+    { L"Type", L"类型", L"類型", L"種類", L"유형", L"Tipo" },
+    { L"Modified", L"修改时间", L"修改時間", L"更新日時", L"수정 날짜", L"Modificado" },
+    { L"Created", L"创建时间", L"建立時間", L"作成日時", L"만든 날짜", L"Creado" },
+    { L"Attributes", L"系统属性", L"系統屬性", L"属性", L"속성", L"Atributos" },
+    { L"Full Path", L"完整路径", L"完整路徑", L"フルパス", L"전체 경로", L"Ruta completa" },
+    { L"Unknown", L"未知属性", L"未知屬性", L"不明", L"알 수 없음", L"Desconocido" },
+    // Idle titles
+    { L"SizeBar · NTFS volumes only", L"空间条 · 仅支持 NTFS 卷", L"空間條 · 僅支援 NTFS 磁碟區", L"SizeBar · NTFS ボリュームのみ対応", L"SizeBar · NTFS 볼륨만 지원", L"SizeBar · Solo volúmenes NTFS" },
+    { L"SizeBar", L"空间条", L"空間條", L"SizeBar", L"SizeBar", L"SizeBar" },
+    // File/Folder words & attrs
+    { L"Folder", L"文件夹", L"資料夾", L"フォルダー", L"폴더", L"Carpeta" },
+    { L"File", L"文件", L"檔案", L"ファイル", L"파일", L"Archivo" },
+    { L"Read-only ", L"只读 ", L"唯讀 ", L"読み取り専用 ", L"읽기 전용 ", L"Solo lectura " },
+    { L"Hidden ", L"隐藏 ", L"隱藏 ", L"隠し ", L"숨김 ", L"Oculto " },
+    { L"System ", L"系统 ", L"系統 ", L"システム ", L"시스템 ", L"Sistema " },
+    { L"Normal", L"常规", L"一般", L"標準", L"일반", L"Normal" },
+    // Tray tips
+    { L"FolderSizeBar · Active", L"FolderSizeBar · 活跃", L"FolderSizeBar · 作用中", L"FolderSizeBar · アクティブ", L"FolderSizeBar · 활성", L"FolderSizeBar · Activo" },
+    { L"FolderSizeBar · Indexing", L"FolderSizeBar · 索引中", L"FolderSizeBar · 索引中", L"FolderSizeBar · インデックス中", L"FolderSizeBar · 인덱싱 중", L"FolderSizeBar · Indexando" },
+    { L"FolderSizeBar · Idle", L"FolderSizeBar · 待机", L"FolderSizeBar · 待機", L"FolderSizeBar · 待機中", L"FolderSizeBar · 대기", L"FolderSizeBar · Inactivo" },
+    { L"FolderSizeBar · Property Mode", L"FolderSizeBar · 属性模式", L"FolderSizeBar · 屬性模式", L"FolderSizeBar · プロパティ表示", L"FolderSizeBar · 속성 모드", L"FolderSizeBar · Modo propiedades" },
+    { L"FolderSizeBar · Log Exported", L"FolderSizeBar · 已导出日志", L"FolderSizeBar · 已匯出記錄", L"FolderSizeBar · ログ出力済み", L"FolderSizeBar · 로그 내보냄", L"FolderSizeBar · Registro exportado" },
+    { L"FolderSizeBar · Double-click for Settings", L"FolderSizeBar · 双击打开设置", L"FolderSizeBar · 連按兩下開啟設定", L"FolderSizeBar · ダブルクリックで設定", L"FolderSizeBar · 더블클릭하여 설정 열기", L"FolderSizeBar · Doble clic para Ajustes" },
+    // Popup
+    { L"Usage · Total ", L"目录占用 · 共 ", L"目錄佔用 · 共 ", L"使用量 · 合計 ", L"사용량 · 총 ", L"Uso · Total " },
+    { L"Items", L"子项", L"子項目", L"項目", L"항목", L"Elementos" },
+    { L"Types", L"类型", L"類型", L"種類", L"유형", L"Tipos" },
+    { L"Ext", L"扩展名", L"副檔名", L"拡張子", L"확장자", L"Ext" },
+    { L"Top", L"大文件", L"大檔案", L"大容量", L"대용량", L"Mayores" },
+    { L"1-4 Views · Backspace Up · Esc Close", L"1-4 切换 · Backspace 上级 · Esc 关闭", L"1-4 切換 · Backspace 上層 · Esc 關閉", L"1-4 切替 · Backspace 上へ · Esc 閉じる", L"1-4 전환 · Backspace 상위 · Esc 닫기", L"1-4 Vistas · Backspace Subir · Esc Cerrar" },
+    { L"Empty folder or no NTFS index", L"当前目录为空或无 NTFS 索引", L"目前目錄為空或無 NTFS 索引", L"空のフォルダーまたは NTFS 未インデックス", L"빈 폴더이거나 NTFS 인덱스가 없습니다", L"Carpeta vacía o sin índice NTFS" },
+    { L"Folder Space Breakdown", L"目录空间占比", L"目錄空間佔比", L"フォルダー容量内訳", L"폴더 공간 비율", L"Desglose de espacio" },
+    // Prefixes
+    { L"[Dir] ", L"[目录] ", L"[目錄] ", L"[DIR] ", L"[폴더] ", L"[Dir] " },
+    { L"[File] ", L"[文件] ", L"[檔案] ", L"[FILE] ", L"[파일] ", L"[Arch] " },
+    { L"[Folder] ", L"[文件夹] ", L"[資料夾] ", L"[フォルダー] ", L"[폴더] ", L"[Carpeta] " },
+    // Menus
+    { L"Folder Breakdown...", L"查看目录占比...", L"檢視目錄佔比...", L"容量内訳を表示...", L"폴더 비율 보기...", L"Ver desglose..." },
+    { L"Open Folder", L"打开文件夹", L"開啟資料夾", L"フォルダーを開く", L"폴더 열기", L"Abrir carpeta" },
+    { L"Open File", L"打开文件", L"開啟檔案", L"ファイルを開く", L"파일 열기", L"Abrir archivo" },
+    { L"Reveal in Explorer", L"定位所在位置", L"定位所在位置", L"エクスプローラーで表示", L"위치 열기", L"Mostrar en Explorador" },
+    { L"Copy Path", L"复制路径", L"複製路徑", L"パスをコピー", L"경로 복사", L"Copiar ruta" },
+    { L"Properties", L"属性", L"內容", L"プロパティ", L"속성", L"Propiedades" },
+    { L"System Context Menu...", L"系统右键菜单...", L"系統右鍵選單...", L"システムメニュー...", L"시스템 메뉴...", L"Menú del sistema..." },
+    { L"Refresh Drive Index", L"刷新当前盘索引", L"重新整理目前磁碟索引", L"ドライブ索引を更新", L"드라이브 인덱스 새로고침", L"Actualizar índice" },
+    { L"Ignore Current Folder", L"忽略当前目录", L"忽略目前目錄", L"このフォルダーを除外", L"현재 폴더 무시", L"Ignorar carpeta actual" },
+    { L"Settings...", L"设置...", L"設定...", L"設定...", L"설정...", L"Ajustes..." },
+    { L"Enable Size Bar (Alt+Shift+S)", L"启用空间条 (Alt+Shift+S)", L"啟用空間條 (Alt+Shift+S)", L"サイズバー有効 (Alt+Shift+S)", L"크기 막대 사용 (Alt+Shift+S)", L"Activar barra (Alt+Shift+S)" },
+    { L"Export Diagnostic Log", L"导出诊断日志", L"匯出診斷記錄", L"診断ログを出力", L"진단 로그 내보내기", L"Exportar registro" },
+    { L"Exit", L"退出", L"結束", L"終了", L"종료", L"Salir" },
+    // Bar Property Mode
+    { L"Folder Info", L"目录属性", L"目錄屬性", L"フォルダー情報", L"폴더 속성", L"Info carpeta" },
+    { L"File Info", L"文件属性", L"檔案屬性", L"ファイル情報", L"파일 속성", L"Info archivo" },
+    { L"  ·  Size: ", L"  ·  大小: ", L"  ·  大小: ", L"  ·  サイズ: ", L"  ·  크기: ", L"  ·  Tamaño: " },
+    { L"  ·  Size: (Indexing/Non-NTFS)", L"  ·  大小: (索引中/非NTFS)", L"  ·  大小: (索引中/非NTFS)", L"  ·  サイズ: (索引中/非NTFS)", L"  ·  크기: (인덱싱/비NTFS)", L"  ·  Tamaño: (Indexando/No NTFS)" },
+    { L"  ·  Type: ", L"  ·  类型: ", L"  ·  類型: ", L"  ·  種類: ", L"  ·  유형: ", L"  ·  Tipo: " },
+    { L"  ·  Modified: ", L"  ·  修改: ", L"  ·  修改: ", L"  ·  更新: ", L"  ·  수정: ", L"  ·  Modif.: " },
+    { L"  ·  Created: ", L"  ·  创建: ", L"  ·  建立: ", L"  ·  作成: ", L"  ·  생성: ", L"  ·  Creado: " },
+    { L"  ·  Attrs: ", L"  ·  属性: ", L"  ·  屬性: ", L"  ·  属性: ", L"  ·  속성: ", L"  ·  Atrib.: " },
+    { L"  ·  Path: ", L"  ·  路径: ", L"  ·  路徑: ", L"  ·  パス: ", L"  ·  경로: ", L"  ·  Ruta: " },
+    // Bar Status
+    { L"Indexing NTFS volume...", L"正在建立 NTFS 索引...", L"正在建立 NTFS 索引...", L"NTFS インデックス作成中...", L"NTFS 인덱스 생성 중...", L"Indexando volumen NTFS..." },
+    { L"Total: ", L"目录总计: ", L"目錄總計: ", L"合計: ", L"합계: ", L"Total: " },
+    { L"\nTotal Size: ", L"\n总占用: ", L"\n總佔用: ", L"\n合計サイズ: ", L"\n총 용량: ", L"\nTamaño total: " },
+    { L"Non-NTFS / Network · Click to Scan", L"非 NTFS / 网盘 · 点击按需统计", L"非 NTFS / 網路磁碟 · 點擊按需統計", L"非NTFS/ネットワーク · クリックで集計", L"비NTFS/네트워크 · 클릭하여 집계", L"No NTFS / Red · Clic para escanear" },
+    { L"\nClick left label for a quick single-level scan (no background lock)", L"\n点击左侧标签执行单次轻量统计（仅统计当前层文件，不常驻后台）", L"\n點擊左側標籤執行單次輕量統計（僅統計目前層檔案，不常駐背景）", L"\n左ラベルをクリックして現在階層のみ軽量集計（常駐なし）", L"\n왼쪽 라벨 클릭 시 현재 폴더만 1회 가볍게 집계합니다", L"\nClic en la etiqueta izquierda para escaneo rápido de este nivel" },
+    { L"Others", L"其他", L"其他", L"その他", L"기타", L"Otros" },
+    // Tooltips
+    { L"\nSize: ", L"\n大小: ", L"\n大小: ", L"\nサイズ: ", L"\n크기: ", L"\nTamaño: " },
+    { L"\nLeft-click Open · Right-click Menu", L"\n左键打开 · 右键更多操作", L"\n左鍵開啟 · 右鍵更多操作", L"\n左クリックで開く · 右クリックでメニュー", L"\n좌클릭 열기 · 우클릭 메뉴", L"\nClic izq. Abrir · Clic der. Menú" },
+    { L"\nRight-click for more options", L"\n右键更多操作", L"\n右鍵更多操作", L"\n右クリックでメニュー", L"\n우클릭으로 메뉴 열기", L"\nClic der. para más opciones" },
+    // Dialogs
+    { L"Icons & Images (*.ico;*.png;*.bmp)\0*.ico;*.png;*.bmp\0All Files (*.*)\0*.*\0",
+      L"图标与图片 (*.ico;*.png;*.bmp)\0*.ico;*.png;*.bmp\0所有文件 (*.*)\0*.*\0",
+      L"圖示與圖片 (*.ico;*.png;*.bmp)\0*.ico;*.png;*.bmp\0所有檔案 (*.*)\0*.*\0",
+      L"アイコン・画像 (*.ico;*.png;*.bmp)\0*.ico;*.png;*.bmp\0すべてのファイル (*.*)\0*.*\0",
+      L"아이콘 및 이미지 (*.ico;*.png;*.bmp)\0*.ico;*.png;*.bmp\0모든 파일 (*.*)\0*.*\0",
+      L"Iconos e imágenes (*.ico;*.png;*.bmp)\0*.ico;*.png;*.bmp\0Todos los archivos (*.*)\0*.*\0" },
+    { L"Config File (*.ini)\0*.ini\0All Files (*.*)\0*.*\0",
+      L"配置文件 (*.ini)\0*.ini\0所有文件 (*.*)\0*.*\0",
+      L"設定檔 (*.ini)\0*.ini\0所有檔案 (*.*)\0*.*\0",
+      L"設定ファイル (*.ini)\0*.ini\0すべてのファイル (*.*)\0*.*\0",
+      L"설정 파일 (*.ini)\0*.ini\0모든 파일 (*.*)\0*.*\0",
+      L"Archivo de config (*.ini)\0*.ini\0Todos los archivos (*.*)\0*.*\0" },
+    { L"Configuration exported.", L"配置已导出。", L"設定已匯出。", L"設定をエクスポートしました。", L"설정을 내보냈습니다.", L"Configuración exportada." },
+    // Settings Window
+    { L"FolderSizeBar Settings", L"FolderSizeBar 设置", L"FolderSizeBar 設定", L"FolderSizeBar 設定", L"FolderSizeBar 설정", L"Ajustes de FolderSizeBar" },
+    { L"Appearance & Font", L"外观与字体", L"外觀與字型", L"外観とフォント", L"외관 및 글꼴", L"Apariencia y fuente" },
+    { L"Behavior & Filter", L"交互与过滤", L"互動與過濾", L"操作とフィルター", L"동작 및 필터", L"Acciones y filtros" },
+    { L"Selection Info", L"选中属性栏", L"選取屬性列", L"選択プロパティ", L"선택 속성 표시줄", L"Info de selección" },
+    { L"Icons & Tools", L"图标与维护", L"圖示與維護", L"アイコンと管理", L"아이콘 및 관리", L"Iconos y gestión" },
+    // GroupBoxes
+    { L"Bar Appearance", L"空间条外观", L"空間條外觀", L"バーの外観", L"막대 외관", L"Apariencia de barra" },
+    { L"Font & Labels", L"字体与标签", L"字型與標籤", L"フォントとラベル", L"글꼴 및 라벨", L"Fuente y etiquetas" },
+    { L"Docking, Theme & Mouse", L"停靠与鼠标交互", L"停靠與滑鼠互動", L"ドック・テーマ・マウス", L"도킹, 테마 및 마우스", L"Anclaje, tema y ratón" },
+    { L"Folder & File Filter Rules", L"目录与文件过滤规则", L"目錄與檔案過濾規則", L"フォルダー・ファイル除外ルール", L"폴더 및 파일 필터 규칙", L"Reglas de filtrado" },
+    { L"Selected Item Properties", L"单击选中属性栏配置", L"單擊選取屬性列設定", L"選択項目のプロパティ表示", L"선택 항목 속성 표시줄 설정", L"Propiedades de selección" },
+    { L"App & Tray Status Icons (.ico/.png/.bmp)", L"程序与托盘状态图标 (.ico/.png/.bmp)", L"程式與系統匣狀態圖示 (.ico/.png/.bmp)", L"アプリ・トレイ状態アイコン (.ico/.png/.bmp)", L"앱 및 트레이 상태 아이콘 (.ico/.png/.bmp)", L"Iconos de app y bandeja (.ico/.png/.bmp)" },
+    { L"Config & Diagnostics", L"配置迁移与诊断维护", L"設定移轉與診斷維護", L"設定管理と診断", L"설정 백업 및 진단", L"Configuración y diagnóstico" },
+    // Appearance Controls
+    { L"Style:", L"样式:", L"樣式:", L"スタイル:", L"스타일:", L"Estilo:" },
+    { L"Flat", L"扁平", L"扁平", L"フラット", L"플랫", L"Plano" },
+    { L"Gradient", L"渐变", L"漸層", L"グラデーション", L"그라데이션", L"Degradado" },
+    { L"Pill", L"胶囊", L"膠囊", L"ピル", L"캡슐", L"Cápsula" },
+    { L"Outline", L"线框", L"線框", L"アウトライン", L"윤곽선", L"Contorno" },
+    { L"Palette:", L"配色:", L"配色:", L"配色:", L"색상표:", L"Paleta:" },
+    { L"Vibrant", L"默认多彩", L"預設多彩", L"カラフル", L"기본 컬러", L"Multicolor" },
+    { L"Morandi", L"莫兰迪", L"莫蘭迪", L"モランディ", L"모란디", L"Morandi" },
+    { L"Business", L"商务蓝橙", L"商務藍橘", L"ビジネス", L"비즈니스", L"Negocios" },
+    { L"Neon", L"科技霓虹", L"科技霓虹", L"ネオン", L"네온", L"Neón" },
+    { L"Mono Grad", L"单色渐变", L"單色漸層", L"単色グラデ", L"단색 그라데", L"Monocromo" },
+    { L"Bg:", L"背景:", L"背景:", L"背景:", L"배경:", L"Fondo:" },
+    { L"Follow System", L"跟随系统", L"跟隨系統", L"システムに従う", L"시스템 설정", L"Sistema" },
+    { L"Light", L"浅色", L"淺色", L"ライト", L"밝게", L"Claro" },
+    { L"Dark", L"深色", L"深色", L"ダーク", L"어둡게", L"Oscuro" },
+    { L"Custom", L"自定义", L"自訂", L"カスタム", L"사용자 지정", L"Personalizado" },
+    { L"Bg Col", L"背景色", L"背景色", L"背景色", L"배경색", L"Fondo" },
+    { L"Txt Col", L"文字色", L"文字色", L"文字色", L"글자색", L"Texto" },
+    { L"Mono:", L"单色基色:", L"單色基色:", L"単色基調:", L"단색 기준:", L"Base:" },
+    { L"Folder...", L"文件夹色...", L"資料夾色...", L"フォルダー...", L"폴더색...", L"Carpeta..." },
+    { L"File...", L"文件色...", L"檔案色...", L"ファイル...", L"파일색...", L"Archivo..." },
+    { L"Label:", L"分段文字:", L"分段文字:", L"表示形式:", L"항목 표시:", L"Etiqueta:" },
+    { L"Name + %", L"名称+占比", L"名稱+佔比", L"名前 + %", L"이름 + %", L"Nombre + %" },
+    { L"Name + Size", L"名称+大小", L"名稱+大小", L"名前 + サイズ", L"이름 + 크기", L"Nombre + Tam." },
+    { L"Size + %", L"大小+占比", L"大小+佔比", L"サイズ + %", L"크기 + %", L"Tam. + %" },
+    { L"Name Only", L"仅名称", L"僅名稱", L"名前のみ", L"이름만", L"Solo nombre" },
+    { L"Height(28-64):", L"高度(28-64):", L"高度(28-64):", L"高さ(28-64):", L"높이(28-64):", L"Alto(28-64):" },
+    { L"Alpha(140-255):", L"透明度(140-255):", L"透明度(140-255):", L"不透明度(140-255):", L"투명도(140-255):", L"Opac.(140-255):" },
+    { L"Radius(0-12):", L"圆角(0-12):", L"圓角(0-12):", L"角丸(0-12):", L"모서리(0-12):", L"Radio(0-12):" },
+    { L"Gap(0-8):", L"间距(0-8):", L"間距(0-8):", L"間隔(0-8):", L"간격(0-8):", L"Espacio(0-8):" },
+    { L"Show outer border", L"显示外边框", L"顯示外框線", L"外枠を表示", L"외곽선 표시", L"Mostrar borde exterior" },
+    { L"Idle Title:", L"空闲标题:", L"閒置標題:", L"待機表示:", L"대기 제목:", L"Título:" },
+    // Font Controls
+    { L"CJK Font:", L"中文字体:", L"中文字型:", L"日本語フォント:", L"한글 글꼴:", L"Fuente CJK:" },
+    { L"Latin Font:", L"英文字体:", L"英文字型:", L"英字フォント:", L"영문 글꼴:", L"Fuente Latín:" },
+    { L"Pick...", L"选择...", L"選擇...", L"選択...", L"선택...", L"Elegir..." },
+    { L"Size(7-18):", L"字号(7-18):", L"字級(7-18):", L"サイズ(7-18):", L"크기(7-18):", L"Tam.(7-18):" },
+    { L"Label W:", L"标签宽度:", L"標籤寬度:", L"ラベル幅:", L"라벨 너비:", L"Ancho:" },
+    { L"Auto", L"自适应", L"自動調整", L"自動", L"자동", L"Auto" },
+    { L"Fixed", L"固定宽度", L"固定寬度", L"固定幅", L"고정 너비", L"Fijo" },
+    // Tab 1 Controls
+    { L"Docking:", L"底部停靠:", L"底部停靠:", L"配置位置:", L"하단 도킹:", L"Anclaje:" },
+    { L"Overlap Bottom", L"底部内嵌", L"底部內嵌", L"下部に重ねる", L"하단 겹침", L"Superponer abajo" },
+    { L"Attach Below", L"底部外贴", L"底部外貼", L"下端に外付け", L"하단 외곽 부착", L"Adjuntar debajo" },
+    { L"UI Theme:", L"界面主题:", L"介面主題:", L"UI テーマ:", L"UI 테마:", L"Tema UI:" },
+    { L"Language:", L"界面语言:", L"介面語言:", L"表示言語:", L"표시 언어:", L"Idioma:" },
+    { L"Left Click:", L"左键动作:", L"左鍵動作:", L"左クリック:", L"좌클릭:", L"Clic izq.:" },
+    { L"Mid Click:", L"中键动作:", L"中鍵動作:", L"中クリック:", L"중클릭:", L"Clic med.:" },
+    { L"Right Click:", L"右键动作:", L"右鍵動作:", L"右クリック:", L"우클릭:", L"Clic der.:" },
+    { L"Open Folder / File", L"打开目录 / 文件", L"開啟目錄 / 檔案", L"フォルダー / ファイルを開く", L"폴더 / 파일 열기", L"Abrir carpeta / archivo" },
+    { L"Folder Breakdown", L"目录占比视图", L"目錄佔比檢視", L"容量内訳ポップアップ", L"폴더 비율 팝업", L"Vista de desglose" },
+    { L"Quick Menu", L"快捷菜单", L"快捷選單", L"クイックメニュー", L"빠른 메뉴", L"Menú rápido" },
+    { L"System Context Menu", L"系统右键菜单", L"系統右鍵選單", L"システム右クリックメニュー", L"시스템 우클릭 메뉴", L"Menú del sistema" },
+    { L"Copy Path", L"复制路径", L"複製路徑", L"パスをコピー", L"경로 복사", L"Copiar ruta" },
+    { L"Reveal in Explorer", L"定位所在位置", L"定位所在位置", L"エクスプローラーで表示", L"위치 열기", L"Mostrar en Explorador" },
+    { L"Do Nothing", L"无操作", L"無動作", L"何もしない", L"동작 없음", L"Sin acción" },
+    { L"Start automatically with Windows", L"开机自启", L"開機自動啟動", L"Windows 起動時に自動実行", L"Windows 시작 시 자동 실행", L"Iniciar con Windows" },
+    { L"Ignore hidden folders & files", L"忽略隐藏目录与隐藏文件", L"忽略隱藏目錄與隱藏檔案", L"隠しフォルダー・ファイルを除外", L"숨김 폴더 및 파일 무시", L"Ignorar carpetas y archivos ocultos" },
+    { L"Ignore system protected items", L"忽略系统保护目录与文件", L"忽略系統保護目錄與檔案", L"システム保護項目を除外", L"시스템 보호 항목 무시", L"Ignorar elementos del sistema" },
+    { L"Presets:", L"常用预设:", L"常用預設:", L"プリセット:", L"프리셋:", L"Preajustes:" },
+    { L"Add", L"添加预设", L"新增預設", L"追加", L"추가", L"Añadir" },
+    { L"System Dirs (Windows / ProgramData / Recycle Bin)", L"系统目录 (Windows / ProgramData / 回收站)", L"系統目錄 (Windows / ProgramData / 資源回收筒)", L"システム (Windows / ProgramData / ごみ箱)", L"시스템 폴더 (Windows / ProgramData / 휴지통)", L"Sistema (Windows / ProgramData / Papelera)" },
+    { L"Dev Dependencies (node_modules / .git / build / dist)", L"开发依赖 (node_modules / .git / build / dist)", L"開發相依 (node_modules / .git / build / dist)", L"開発依存 (node_modules / .git / build / dist)", L"개발 종속성 (node_modules / .git / build / dist)", L"Desarrollo (node_modules / .git / build / dist)" },
+    { L"Temp & Cache (Temp / Cache / Code Cache)", L"临时与缓存 (Temp / Cache / Code Cache)", L"暫存與快取 (Temp / Cache / Code Cache)", L"一時・キャッシュ (Temp / Cache / Code Cache)", L"임시 및 캐시 (Temp / Cache / Code Cache)", L"Temp y caché (Temp / Cache / Code Cache)" },
+    { L"Program Files (Program Files / x86)", L"软件安装目录 (Program Files)", L"軟體安裝目錄 (Program Files)", L"プログラム (Program Files)", L"프로그램 설치 폴더 (Program Files)", L"Archivos de programa (Program Files)" },
+    { L"Hidden Configs (.vscode / .idea / .cache)", L"隐藏配置目录 (.vscode / .idea / .cache)", L"隱藏設定目錄 (.vscode / .idea / .cache)", L"隠し設定 (.vscode / .idea / .cache)", L"숨김 설정 폴더 (.vscode / .idea / .cache)", L"Configs ocultas (.vscode / .idea / .cache)" },
+    { L"Custom ignored paths or folder names (semicolon ; separated):", L"自定义忽略路径或目录名（分号 ; 分隔，命中时自动隐藏空间条）:", L"自訂忽略路徑或目錄名（分號 ; 分隔，命中時自動隱藏空間條）:", L"カスタム除外パス・フォルダー名（セミコロン ; 区切り）:", L"사용자 지정 무시 경로/폴더명 (세미콜론 ; 으로 구분):", L"Rutas o carpetas ignoradas (separadas por punto y coma ;):" },
+    { L"Add Current Folder", L"添加当前浏览目录", L"新增目前瀏覽目錄", L"現在のフォルダーを追加", L"현재 폴더 추가", L"Añadir carpeta actual" },
+    { L"Clear", L"清空规则", L"清空規則", L"クリア", L"초기화", L"Limpiar" },
+    { L"Tip: Press Alt+Shift+S anytime to toggle the space bar.", L"提示: 全局快捷键 Alt+Shift+S 可随时一键隐藏或显示空间条。", L"提示: 全域快速鍵 Alt+Shift+S 可隨時一鍵隱藏或顯示空間條。", L"ヒント: Alt+Shift+S でいつでもバーの表示/非表示を切替できます。", L"팁: Alt+Shift+S 단축키로 언제든 크기 막대를 숨기거나 표시할 수 있습니다.", L"Consejo: Pulsa Alt+Shift+S para ocultar o mostrar la barra." },
+    // Tab 2 Controls
+    { L"Show properties on file click", L"选中文件时显示属性", L"選取檔案時顯示屬性", L"ファイル選択時にプロパティ表示", L"파일 선택 시 속성 표시", L"Mostrar propiedades al seleccionar archivo" },
+    { L"Show properties on folder click", L"选中文件夹时显示属性", L"選取資料夾時顯示屬性", L"フォルダー選択時にプロパティ表示", L"폴더 선택 시 속성 표시", L"Mostrar propiedades al seleccionar carpeta" },
+    { L"Check items to show, drag rows to reorder:", L"勾选显示项，拖拽条目调整顺序:", L"勾選顯示項，拖曳項目調整順序:", L"表示項目をチェックし、ドラッグで並び替え:", L"표시할 항목을 선택하고 드래그하여 순서를 변경하세요:", L"Marca los campos a mostrar y arrastra para reordenar:" },
+    // Tab 3 Controls
+    { L"Window:", L"窗口图标:", L"視窗圖示:", L"ウィンドウ:", L"창 아이콘:", L"Ventana:" },
+    { L"Active:", L"活跃状态:", L"作用中:", L"アクティブ:", L"활성 상태:", L"Activo:" },
+    { L"Indexing:", L"索引状态:", L"索引狀態:", L"索引中:", L"인덱싱:", L"Indexando:" },
+    { L"Idle:", L"待机状态:", L"待機狀態:", L"待機中:", L"대기 상태:", L"Inactivo:" },
+    { L"Prop Mode:", L"属性模式:", L"屬性模式:", L"プロパティ:", L"속성 모드:", L"Propiedades:" },
+    { L"Error:", L"异常状态:", L"異常狀態:", L"異常状態:", L"오류 상태:", L"Error:" },
+    { L"Browse...", L"浏览...", L"瀏覽...", L"参照...", L"찾아보기...", L"Examinar..." },
+    { L"Import INI", L"导入配置", L"匯入設定", L"設定インポート", L"설정 가져오기", L"Importar INI" },
+    { L"Export INI", L"导出配置", L"匯出設定", L"設定エクスポート", L"설정 내보내기", L"Exportar INI" },
+    { L"Reset Default", L"恢复默认", L"恢復預設", L"既定に戻す", L"기본값 복원", L"Restablecer" },
+    { L"Export Logs", L"导出诊断日志", L"匯出診斷記錄", L"診断ログ出力", L"진단 로그", L"Exportar logs" },
+    // Footer
+    { L"Changes preview live immediately", L"所有修改即时预览生效", L"所有修改即時預覽生效", L"変更は即座にライブプレビューされます", L"모든 변경 사항이 즉시 미리보기됩니다", L"Los cambios se previsualizan al instante" },
+    { L"Save & Close", L"保存并关闭", L"儲存並關閉", L"保存して閉じる", L"저장 및 닫기", L"Guardar y cerrar" },
+    { L"Cancel", L"取消", L"取消", L"キャンセル", L"취소", L"Cancelar" },
+    // Engine Category Translations
+    { L"Videos", L"视频", L"影片", L"動画", L"동영상", L"Vídeos" },
+    { L"Images", L"图片", L"圖片", L"画像", L"이미지", L"Imágenes" },
+    { L"Audio", L"音频", L"音訊", L"音声", L"오디오", L"Audio" },
+    { L"Archives & ISOs", L"压缩与镜像", L"壓縮與映像", L"アーカイブ", L"압축 및 이미지", L"Archivos e ISO" },
+    { L"Apps & System", L"程序与系统", L"程式與系統", L"アプリ・システム", L"프로그램 및 시스템", L"Apps y sistema" },
+    { L"Documents", L"文档", L"文件", L"ドキュメント", L"문서", L"Documentos" },
+    { L"Code & Config", L"代码与配置", L"程式碼與設定", L"コード・設定", L"코드 및 설정", L"Código y config" },
+    { L"Others", L"其他", L"其他", L"その他", L"기타", L"Otros" },
+    { L"(No extension)", L"(无扩展名)", L"(無副檔名)", L"(拡張子なし)", L"(확장자 없음)", L"(Sin extensión)" },
+};
+static_assert(std::size(kUiTable) == static_cast<size_t>(UiStr::Count), "UiStr / kUiTable mismatch");
+
+inline const wchar_t* Tr(UiStr id, int lang) {
+    int l = std::clamp(lang, 0, kUiLangCount - 1);
+    return kUiTable[static_cast<int>(id)][l];
+}
+
+inline const wchar_t* TrCur(UiStr id) {
+    return Tr(id, g_uiLang.load(std::memory_order_relaxed));
+}
+
+inline std::wstring TranslateEngineCategory(const std::wstring& raw, int lang) {
+    if (raw == L"视频") return Tr(UiStr::CatVideo, lang);
+    if (raw == L"图片") return Tr(UiStr::CatImage, lang);
+    if (raw == L"音频") return Tr(UiStr::CatAudio, lang);
+    if (raw == L"压缩与镜像") return Tr(UiStr::CatArchive, lang);
+    if (raw == L"程序与系统") return Tr(UiStr::CatSystem, lang);
+    if (raw == L"文档") return Tr(UiStr::CatDoc, lang);
+    if (raw == L"代码与配置") return Tr(UiStr::CatCode, lang);
+    if (raw == L"其他") return Tr(UiStr::CatOther, lang);
+    if (raw == L"(无扩展名)") return Tr(UiStr::CatNoExt, lang);
+    return raw;
+}
 
 constexpr int kPropCount = 6;
 enum PropFieldId : int {
@@ -207,15 +483,16 @@ enum PropFieldId : int {
     PROP_PATH     = 5
 };
 
-const wchar_t* GetPropFieldDisplayName(int propId) {
+const wchar_t* GetPropFieldDisplayName(int propId, int lang = -1) {
+    if (lang < 0) lang = g_uiLang.load(std::memory_order_relaxed);
     switch (propId) {
-        case PROP_SIZE:     return L"大小";
-        case PROP_TYPE:     return L"类型";
-        case PROP_MODIFIED: return L"修改时间";
-        case PROP_CREATED:  return L"创建时间";
-        case PROP_ATTRS:    return L"系统属性";
-        case PROP_PATH:     return L"完整路径";
-        default:            return L"未知属性";
+        case PROP_SIZE:     return Tr(UiStr::PropSize, lang);
+        case PROP_TYPE:     return Tr(UiStr::PropType, lang);
+        case PROP_MODIFIED: return Tr(UiStr::PropModified, lang);
+        case PROP_CREATED:  return Tr(UiStr::PropCreated, lang);
+        case PROP_ATTRS:    return Tr(UiStr::PropAttrs, lang);
+        case PROP_PATH:     return Tr(UiStr::PropPath, lang);
+        default:            return Tr(UiStr::PropUnknown, lang);
     }
 }
 
@@ -242,7 +519,8 @@ struct SharedCrashBreadcrumb {
 // 个性化配置结构 + INI 持久化
 // ----------------------------------------------------------------------------
 struct UserSettings {
-    std::wstring customIdleTitle        = L"空间条 · 仅支持 NTFS 卷";
+    int          uiLanguage             = 0;    // 0=English(默认), 1=简体中文, 2=繁體中文, 3=日本語, 4=한국어, 5=Español
+    std::wstring customIdleTitle;
     std::wstring ignoredPaths;
 
     std::wstring fontNameCN             = L"Microsoft YaHei UI";
@@ -425,7 +703,8 @@ std::wstring SerializePropOrder(const std::array<int, kPropCount>& order) {
 
 UserSettings LoadUserSettingsFrom(const std::wstring& ini) {
     UserSettings s{};
-    s.customIdleTitle = ReadIniStr(L"General", L"CustomIdleTitle", s.customIdleTitle, ini);
+    s.uiLanguage      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"UiLanguage", 0, ini.c_str())), 0, kUiLangCount - 1);
+    s.customIdleTitle = ReadIniStr(L"General", L"CustomIdleTitle", L"", ini);
     s.ignoredPaths    = ReadIniStr(L"General", L"IgnoredPaths", L"", ini);
     s.autoStart       = GetPrivateProfileIntW(L"General", L"AutoStart", 0, ini.c_str()) != 0;
     s.leftClickMode     = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"LeftClickModeV2", 0, ini.c_str())), 0, 6);
@@ -486,6 +765,7 @@ UserSettings LoadUserSettings() {
 }
 
 void SaveUserSettingsTo(const UserSettings& s, const std::wstring& ini) {
+    WritePrivateProfileStringW(L"General", L"UiLanguage", std::to_wstring(s.uiLanguage).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"CustomIdleTitle", s.customIdleTitle.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"IgnoredPaths", s.ignoredPaths.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"AutoStart", s.autoStart ? L"1" : L"0", ini.c_str());
@@ -1224,15 +1504,15 @@ bool QuerySelectedItemDetails(const std::wstring& itemPath,
                        SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES)) {
         outDetails.typeName = sfi.szTypeName;
     } else {
-        outDetails.typeName = isDir ? L"文件夹" : L"文件";
+        outDetails.typeName = isDir ? TrCur(UiStr::FolderWord) : TrCur(UiStr::FileWord);
     }
 
     std::wstring flags;
-    if (fad.dwFileAttributes & FILE_ATTRIBUTE_READONLY) flags += L"只读 ";
-    if (fad.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN)   flags += L"隐藏 ";
-    if (fad.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM)   flags += L"系统 ";
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_READONLY) flags += TrCur(UiStr::AttrReadOnly);
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN)   flags += TrCur(UiStr::AttrHidden);
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM)   flags += TrCur(UiStr::AttrSystem);
     if (!flags.empty() && flags.back() == L' ') flags.pop_back();
-    outDetails.attrFlags = flags.empty() ? L"常规" : flags;
+    outDetails.attrFlags = flags.empty() ? TrCur(UiStr::AttrNormal) : flags;
     return true;
 }
 
@@ -1811,13 +2091,13 @@ void RefreshTrayIconForState(AppVisualState st, bool forceUpdate = false) {
     if (!forceUpdate && st == g_app.currentVisual) return;
     g_app.currentVisual = st;
     g_app.nid.hIcon = g_app.iconManager.GetTrayIcon(st);
-    const wchar_t* stateTip = L"FolderSizeBar v2.0";
+    const wchar_t* stateTip = TrCur(UiStr::TrayIdle);
     switch (st) {
-        case AppVisualState::Active:   stateTip = L"FolderSizeBar · 活跃"; break;
-        case AppVisualState::Scanning: stateTip = L"FolderSizeBar · 索引中"; break;
-        case AppVisualState::Idle:     stateTip = L"FolderSizeBar · 待机"; break;
-        case AppVisualState::FileProp: stateTip = L"FolderSizeBar · 属性模式"; break;
-        case AppVisualState::Error:    stateTip = L"FolderSizeBar · 已导出日志"; break;
+        case AppVisualState::Active:   stateTip = TrCur(UiStr::TrayActive); break;
+        case AppVisualState::Scanning: stateTip = TrCur(UiStr::TrayScanning); break;
+        case AppVisualState::Idle:     stateTip = TrCur(UiStr::TrayIdle); break;
+        case AppVisualState::FileProp: stateTip = TrCur(UiStr::TrayFileProp); break;
+        case AppVisualState::Error:    stateTip = TrCur(UiStr::TrayError); break;
     }
     wcscpy_s(g_app.nid.szTip, stateTip);
     Shell_NotifyIconW(NIM_MODIFY, &g_app.nid);
@@ -2176,10 +2456,14 @@ void PaintSubdirPopup(HWND hwnd) {
     Gdiplus::SolidBrush accentBr(accentCol);
 
     auto& pop = g_app.subdirPopup;
-    std::wstring title = L"目录占用 · 共 " + FormatBytes(pop.totalSize);
-    DrawMixedFontString(g, title, hdrCN, hdrEN, Gdiplus::RectF(16.0f, 10.0f, 220.0f, 24.0f), textBr);
+    int lang = g_uiLang.load(std::memory_order_relaxed);
+    std::wstring title = std::wstring(Tr(UiStr::PopupTitlePrefix, lang)) + FormatBytes(pop.totalSize);
+    DrawMixedFontString(g, title, hdrCN, hdrEN, Gdiplus::RectF(16.0f, 10.0f, 250.0f, 24.0f), textBr);
 
-    const wchar_t* kTabNames[4] = { L"子项", L"类型", L"扩展名", L"大文件" };
+    const wchar_t* kTabNames[4] = {
+        Tr(UiStr::PopupTabItems, lang), Tr(UiStr::PopupTabCategory, lang),
+        Tr(UiStr::PopupTabExt, lang),   Tr(UiStr::PopupTabTopFiles, lang)
+    };
     pop.tabRects.clear();
     float tabRight = static_cast<float>(w - 14);
     float tabW = 60.0f;
@@ -2227,8 +2511,8 @@ void PaintSubdirPopup(HWND hwnd) {
             cx += 12.0f;
         }
     }
-    DrawMixedFontString(g, L"1-4 切换 · Backspace 上级 · Esc 关闭", rowCN, rowEN,
-                        Gdiplus::RectF(static_cast<float>(w - 236), crumbY, 222.0f, 20.0f), subBr, false);
+    DrawMixedFontString(g, Tr(UiStr::PopupKeyHint, lang), rowCN, rowEN,
+                        Gdiplus::RectF(static_cast<float>(w - 246), crumbY, 232.0f, 20.0f), subBr, false);
 
     Gdiplus::Pen divPen(borderCol, 1.0f);
     g.DrawLine(&divPen, 16.0f, 64.0f, static_cast<float>(w - 16), 64.0f);
@@ -2241,7 +2525,7 @@ void PaintSubdirPopup(HWND hwnd) {
     int dirRank = 0, fileRank = 0;
     size_t maxRows = std::min<size_t>(pop.entries.size(), 14);
     if (maxRows == 0) {
-        DrawMixedFontString(g, L"当前目录为空或无 NTFS 索引", rowCN, rowEN,
+        DrawMixedFontString(g, Tr(UiStr::PopupEmpty, lang), rowCN, rowEN,
                             Gdiplus::RectF(16.0f, curY, static_cast<float>(w - 32), 26.0f), subBr);
     } else {
         for (size_t i = 0; i < maxRows; ++i) {
@@ -2260,8 +2544,9 @@ void PaintSubdirPopup(HWND hwnd) {
             Gdiplus::SolidBrush dotBr(segCol);
             g.FillEllipse(&dotBr, 20.0f, curY + 8.5f, 8.0f, 8.0f);
 
-            std::wstring prefix = (pop.viewMode == 0) ? (e.isDirectory ? L"[目录] " : L"[文件] ") : L"";
-            DrawMixedFontString(g, prefix + e.name, rowCN, rowEN,
+            std::wstring prefix = (pop.viewMode == 0) ? (e.isDirectory ? Tr(UiStr::PrefixDir, lang) : Tr(UiStr::PrefixFile, lang)) : L"";
+            std::wstring dispName = (pop.viewMode == 1 || pop.viewMode == 2) ? TranslateEngineCategory(e.name, lang) : e.name;
+            DrawMixedFontString(g, prefix + dispName, rowCN, rowEN,
                                 Gdiplus::RectF(34.0f, curY, 174.0f, rowH - 2.0f), textBr);
 
             Gdiplus::RectF trackRc(214.0f, curY + 6.0f, barMaxW, rowH - 14.0f);
@@ -2425,7 +2710,7 @@ void ShowSubdirVisualPopup(const std::wstring& dirPath, POINT anchorPt, int init
 
     g_app.subdirPopup.hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-        L"FolderSizeBarSubdirPopupClassV2", L"目录空间占比",
+        L"FolderSizeBarSubdirPopupClassV2", TrCur(UiStr::PopupWindowTitle),
         WS_POPUP, x, y, popW, popH,
         g_app.hwndBar, nullptr, g_app.hInstance, nullptr
     );
@@ -2531,15 +2816,15 @@ void RunNonNtfsOnDemandScan(const std::wstring& dirPath) {
 void ShowSegmentQuickMenu(HWND hwnd, const BarSegment& seg, POINT screenPt) {
     HMENU menu = CreatePopupMenu();
     if (seg.isDirectory) {
-        AppendMenuW(menu, MF_STRING, kSegMenuVisualChart, L"查看目录占比...");
+        AppendMenuW(menu, MF_STRING, kSegMenuVisualChart, TrCur(UiStr::MenuViewRatio));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
-    AppendMenuW(menu, MF_STRING, kSegMenuOpen,        seg.isDirectory ? L"打开文件夹" : L"打开文件");
-    AppendMenuW(menu, MF_STRING, kSegMenuLocate,      L"定位所在位置");
-    AppendMenuW(menu, MF_STRING, kSegMenuCopyPath,    L"复制路径");
-    AppendMenuW(menu, MF_STRING, kSegMenuProps,       L"属性");
+    AppendMenuW(menu, MF_STRING, kSegMenuOpen,        seg.isDirectory ? TrCur(UiStr::MenuOpenFolder) : TrCur(UiStr::MenuOpenFile));
+    AppendMenuW(menu, MF_STRING, kSegMenuLocate,      TrCur(UiStr::MenuLocate));
+    AppendMenuW(menu, MF_STRING, kSegMenuCopyPath,    TrCur(UiStr::MenuCopyPath));
+    AppendMenuW(menu, MF_STRING, kSegMenuProps,       TrCur(UiStr::MenuProps));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kSegMenuNativeShell, L"系统右键菜单...");
+    AppendMenuW(menu, MF_STRING, kSegMenuNativeShell, TrCur(UiStr::MenuNativeShell));
 
     g_app.keepBarAliveUntilMs = GetTickCount64() + 500;
     SetForegroundWindow(hwnd);
@@ -3153,9 +3438,10 @@ void PaintBar(HWND hwnd) {
     bool usePropMode = data.selectedItem.valid &&
                        ((!data.selectedItem.isDirectory && cfg.showSelectedFileInfo) ||
                         (data.selectedItem.isDirectory && cfg.showSelectedFolderInfo));
+    int uiLang = cfg.uiLanguage;
     if (usePropMode) {
         const auto& item = data.selectedItem;
-        std::wstring badgeText = item.isDirectory ? L"目录属性" : L"文件属性";
+        std::wstring badgeText = item.isDirectory ? Tr(UiStr::BadgeDirProp, uiLang) : Tr(UiStr::BadgeFileProp, uiLang);
 
         Gdiplus::SizeF badgeSz = MeasureMixedFont(g, badgeText, segFontCN, segFontEN);
         float badgeW = std::clamp(badgeSz.Width + 16.0f, 54.0f, 160.0f);
@@ -3176,17 +3462,17 @@ void PaintBar(HWND hwnd) {
             switch (propId) {
                 case PROP_SIZE:
                     if (item.sizeKnown) {
-                        info << L"  ·  大小: " << FormatBytes(item.itemSize);
+                        info << Tr(UiStr::PropSepSize, uiLang) << FormatBytes(item.itemSize);
                         if (!item.isDirectory) info << L" (" << item.itemSize << L" B)";
                     } else {
-                        info << L"  ·  大小: (索引中/非NTFS)";
+                        info << Tr(UiStr::PropSepSizePending, uiLang);
                     }
                     break;
-                case PROP_TYPE:     info << L"  ·  类型: " << item.typeName; break;
-                case PROP_MODIFIED: info << L"  ·  修改: " << item.modifiedTime; break;
-                case PROP_CREATED:  info << L"  ·  创建: " << item.createdTime; break;
-                case PROP_ATTRS:    info << L"  ·  属性: " << item.attrFlags; break;
-                case PROP_PATH:     info << L"  ·  路径: " << item.fullPath; break;
+                case PROP_TYPE:     info << Tr(UiStr::PropSepType, uiLang) << item.typeName; break;
+                case PROP_MODIFIED: info << Tr(UiStr::PropSepModified, uiLang) << item.modifiedTime; break;
+                case PROP_CREATED:  info << Tr(UiStr::PropSepCreated, uiLang) << item.createdTime; break;
+                case PROP_ATTRS:    info << Tr(UiStr::PropSepAttrs, uiLang) << item.attrFlags; break;
+                case PROP_PATH:     info << Tr(UiStr::PropSepPath, uiLang) << item.fullPath; break;
             }
         }
 
@@ -3205,23 +3491,23 @@ void PaintBar(HWND hwnd) {
     // 模式 B：目录彩色分段空间条模式
     std::wstring leftLabel;
     if (data.queryState == 1) {
-        leftLabel = L"正在建立 NTFS 索引...";
+        leftLabel = Tr(UiStr::BarIndexing, uiLang);
         g_app.leftFullTooltip = leftLabel;
     } else if (data.queryState == 0) {
-        leftLabel = L"目录总计: " + FormatBytes(data.dirTotalSize);
-        g_app.leftFullTooltip = data.currentPath + L"\n总占用: " + FormatBytes(data.dirTotalSize);
+        leftLabel = std::wstring(Tr(UiStr::BarDirTotal, uiLang)) + FormatBytes(data.dirTotalSize);
+        g_app.leftFullTooltip = data.currentPath + Tr(UiStr::BarTipTotal, uiLang) + FormatBytes(data.dirTotalSize);
         if (g_app.hoveredIdx >= 0 && g_app.hoveredIdx < static_cast<int>(data.entries.size())) {
             const auto& he = data.entries[static_cast<size_t>(g_app.hoveredIdx)];
             std::wostringstream oss;
-            oss << (he.isDirectory ? L"[目录] " : L"[文件] ") << he.name << L" · " << FormatBytes(he.size)
+            oss << (he.isDirectory ? Tr(UiStr::PrefixDir, uiLang) : Tr(UiStr::PrefixFile, uiLang)) << he.name << L" · " << FormatBytes(he.size)
                 << L" (" << std::fixed << std::setprecision(1) << (he.ratio * 100.0f) << L"%)";
             leftLabel = oss.str();
         }
     } else if (!data.currentPath.empty()) {
-        leftLabel = L"非 NTFS / 网盘 · 点击按需统计";
-        g_app.leftFullTooltip = data.currentPath + L"\n点击左侧标签执行单次轻量统计（仅统计当前层文件，不常驻后台）";
+        leftLabel = Tr(UiStr::BarNonNtfs, uiLang);
+        g_app.leftFullTooltip = data.currentPath + Tr(UiStr::BarNonNtfsTip, uiLang);
     } else {
-        leftLabel = cfg.customIdleTitle.empty() ? L"空间条" : cfg.customIdleTitle;
+        leftLabel = cfg.customIdleTitle.empty() ? Tr(UiStr::DefaultIdleTitle, uiLang) : cfg.customIdleTitle;
         g_app.leftFullTooltip = leftLabel;
     }
 
@@ -3289,7 +3575,7 @@ void PaintBar(HWND hwnd) {
                 uint64_t rest = data.dirTotalSize - shownBytes;
                 BarSegment other{};
                 other.rect = Gdiplus::RectF(cursorX, barTop, (leftMargin + availWidth) - cursorX, barHeight);
-                other.name = L"其他";
+                other.name = Tr(UiStr::BarOthers, uiLang);
                 other.size = rest;
                 other.ratio = static_cast<float>(static_cast<double>(rest) / static_cast<double>(data.dirTotalSize));
                 other.isOthers = true;
@@ -3332,7 +3618,7 @@ bool BrowseIconFile(HWND owner, std::wstring& outPath) {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner   = owner;
-    ofn.lpstrFilter = L"图标与图片 (*.ico;*.png;*.bmp)\0*.ico;*.png;*.bmp\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFilter = TrCur(UiStr::FilterIcons);
     ofn.lpstrFile   = fileBuf;
     ofn.nMaxFile    = ARRAYSIZE(fileBuf);
     ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
@@ -3636,7 +3922,7 @@ void UpdateSettingsTabVisibility(HWND hwnd, int tab) {
     showIds({
         IDC_GRP_DOCK_SYS, IDC_LBL_DOCK, IDC_COMBO_BOTTOM_DOCK,
         IDC_LBL_LCLICK, IDC_COMBO_LCLICK_MODE, IDC_LBL_MCLICK, IDC_COMBO_MCLICK_MODE,
-        IDC_LBL_RCLICK, IDC_COMBO_RCLICK_MODE, IDC_LBL_SET_THEME, IDC_COMBO_SET_THEME, IDC_CHK_AUTO_START,
+        IDC_LBL_RCLICK, IDC_COMBO_RCLICK_MODE, IDC_LBL_SET_THEME, IDC_COMBO_SET_THEME, IDC_LBL_LANG, IDC_COMBO_LANG, IDC_CHK_AUTO_START,
         IDC_GRP_FILTER, IDC_CHK_IGN_HIDDEN, IDC_CHK_IGN_SYSTEM,
         IDC_LBL_IGN_PRESET, IDC_COMBO_IGN_PRESET, IDC_BTN_ADD_PRESET,
         IDC_LBL_IGNORE_PATHS, IDC_EDIT_IGNORE_PATHS,
@@ -3786,29 +4072,33 @@ void LayoutSettingsWindow(HWND hwnd) {
     mv(IDC_EDIT_LABEL_WIDTH, col2X + col2W - lblPxW - lblEditW - S(2), f3, lblEditW, S(21));
     mv(IDC_LBL_LABEL_PX,     col2X + col2W - lblPxW, f3 + S(3), lblPxW, S(18));
 
-    // ---------- Tab 1: 交互与过滤（严格约束 yDock + hDock + gapY + hFilt == py + ph）----------
-    int hDock = S(112);
-    int hFilt = std::max(S(170), ph - hDock - gapY);
+    // ---------- Tab 1: 交互与过滤（含语言切换，严格约束 yDock + hDock + gapY + hFilt == py + ph）----------
+    int hDock = S(136);
+    int hFilt = std::max(S(160), ph - hDock - gapY);
     int yDock = py;
     int yFilt = yDock + hDock + gapY;
 
     mv(IDC_GRP_DOCK_SYS, px, yDock, pw, hDock);
     int d1 = yDock + S(20);
-    mv(IDC_LBL_DOCK,          ix, d1 + S(3), S(60), S(18));
-    mv(IDC_COMBO_BOTTOM_DOCK, ix + S(62), d1, halfW - S(62), S(110));
-    mv(IDC_LBL_SET_THEME,     col2X, d1 + S(3), S(60), S(18));
-    mv(IDC_COMBO_SET_THEME,   col2X + S(62), d1, col2W - S(62), S(110));
+    mv(IDC_LBL_DOCK,          ix, d1 + S(3), S(68), S(18));
+    mv(IDC_COMBO_BOTTOM_DOCK, ix + S(70), d1, halfW - S(70), S(110));
+    mv(IDC_LBL_SET_THEME,     col2X, d1 + S(3), S(68), S(18));
+    mv(IDC_COMBO_SET_THEME,   col2X + S(70), d1, col2W - S(70), S(110));
 
-    int d2 = yDock + S(49);
-    mv(IDC_LBL_LCLICK,        ix, d2 + S(3), S(60), S(18));
-    mv(IDC_COMBO_LCLICK_MODE, ix + S(62), d2, halfW - S(62), S(160));
-    mv(IDC_LBL_MCLICK,        col2X, d2 + S(3), S(60), S(18));
-    mv(IDC_COMBO_MCLICK_MODE, col2X + S(62), d2, col2W - S(62), S(160));
+    int d2 = yDock + S(48);
+    mv(IDC_LBL_LCLICK,        ix, d2 + S(3), S(68), S(18));
+    mv(IDC_COMBO_LCLICK_MODE, ix + S(70), d2, halfW - S(70), S(160));
+    mv(IDC_LBL_MCLICK,        col2X, d2 + S(3), S(68), S(18));
+    mv(IDC_COMBO_MCLICK_MODE, col2X + S(70), d2, col2W - S(70), S(160));
 
-    int d3 = yDock + S(78);
-    mv(IDC_LBL_RCLICK,        ix, d3 + S(3), S(60), S(18));
-    mv(IDC_COMBO_RCLICK_MODE, ix + S(62), d3, halfW - S(62), S(160));
-    mv(IDC_CHK_AUTO_START,    col2X, d3 + S(2), col2W, S(20));
+    int d3 = yDock + S(76);
+    mv(IDC_LBL_RCLICK,        ix, d3 + S(3), S(68), S(18));
+    mv(IDC_COMBO_RCLICK_MODE, ix + S(70), d3, halfW - S(70), S(160));
+    mv(IDC_LBL_LANG,          col2X, d3 + S(3), S(68), S(18));
+    mv(IDC_COMBO_LANG,        col2X + S(70), d3, col2W - S(70), S(160));
+
+    int d4 = yDock + S(106);
+    mv(IDC_CHK_AUTO_START,    ix, d4, iw, S(20));
 
     mv(IDC_GRP_FILTER, px, yFilt, pw, hFilt);
     int g1 = yFilt + S(20);
@@ -3876,6 +4166,168 @@ void LayoutSettingsWindow(HWND hwnd) {
     RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
+void RepopulateComboKeepSel(HWND hwnd, int ctrlId, std::initializer_list<const wchar_t*> items) {
+    HWND cb = GetDlgItem(hwnd, ctrlId);
+    if (!cb) return;
+    int sel = static_cast<int>(SendMessageW(cb, CB_GETCURSEL, 0, 0));
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+    int idx = 0;
+    for (const auto* s : items) {
+        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+        ++idx;
+    }
+    if (sel >= 0 && sel < idx) SendMessageW(cb, CB_SETCURSEL, sel, 0);
+    else if (idx > 0) SendMessageW(cb, CB_SETCURSEL, 0, 0);
+}
+
+void RefreshSettingsWindowLanguage(HWND hwnd, int lang) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    bool prevPop = g_app.populatingSettings;
+    g_app.populatingSettings = true;
+
+    SetWindowTextW(hwnd, Tr(UiStr::SettingsTitle, lang));
+
+    HWND hTab = GetDlgItem(hwnd, IDC_TAB_SETTINGS);
+    if (hTab) {
+        const wchar_t* tabs[4] = {
+            Tr(UiStr::TabAppearance, lang), Tr(UiStr::TabInteraction, lang),
+            Tr(UiStr::TabProps, lang),      Tr(UiStr::TabIcons, lang)
+        };
+        for (int i = 0; i < 4; ++i) {
+            TCITEMW ti{};
+            ti.mask = TCIF_TEXT;
+            ti.pszText = const_cast<LPWSTR>(tabs[i]);
+            TabCtrl_SetItem(hTab, i, &ti);
+        }
+    }
+
+    auto setTxt = [&](int id, UiStr sid) { SetDlgItemTextW(hwnd, id, Tr(sid, lang)); };
+    setTxt(IDC_GRP_APPEARANCE, UiStr::GrpAppearance);
+    setTxt(IDC_GRP_FONT,       UiStr::GrpFont);
+    setTxt(IDC_GRP_DOCK_SYS,   UiStr::GrpDockSys);
+    setTxt(IDC_GRP_FILTER,     UiStr::GrpFilter);
+    setTxt(IDC_GRP_PROPS,      UiStr::GrpProps);
+    setTxt(IDC_GRP_ICONS,      UiStr::GrpIcons);
+    setTxt(IDC_GRP_MAINT,      UiStr::GrpMaint);
+
+    setTxt(IDC_LBL_STYLE,          UiStr::LblStyle);
+    setTxt(IDC_LBL_THEME,          UiStr::LblTheme);
+    setTxt(IDC_LBL_BG,             UiStr::LblBg);
+    setTxt(IDC_BTN_PICK_BG_COLOR,  UiStr::BtnBgColor);
+    setTxt(IDC_BTN_PICK_TXT_COLOR, UiStr::BtnTextColor);
+    setTxt(IDC_LBL_MONO,           UiStr::LblMono);
+    setTxt(IDC_BTN_PICK_DIR_MONO,  UiStr::BtnDirColor);
+    setTxt(IDC_BTN_PICK_FILE_MONO, UiStr::BtnFileColor);
+    setTxt(IDC_LBL_SEG_LABEL,      UiStr::LblSegLabel);
+    setTxt(IDC_LBL_HEIGHT,         UiStr::LblHeight);
+    setTxt(IDC_LBL_OPACITY,        UiStr::LblOpacity);
+    setTxt(IDC_LBL_RADIUS,         UiStr::LblRadius);
+    setTxt(IDC_LBL_GAP,            UiStr::LblGap);
+    setTxt(IDC_CHK_SHOW_BORDER,    UiStr::ChkShowBorder);
+    setTxt(IDC_LBL_IDLE,           UiStr::LblIdleTitle);
+    setTxt(IDC_LBL_FONT_CN,        UiStr::LblFontCN);
+    setTxt(IDC_BTN_PICK_FONT_CN,   UiStr::BtnPickFont);
+    setTxt(IDC_LBL_FONT_EN,        UiStr::LblFontEN);
+    setTxt(IDC_BTN_PICK_FONT_EN,   UiStr::BtnPickFont);
+    setTxt(IDC_LBL_FONT_SIZE,      UiStr::LblFontSize);
+    setTxt(IDC_LBL_LABEL_W,        UiStr::LblLabelWidth);
+
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_BAR_STYLE, {
+        Tr(UiStr::StyleFlat, lang), Tr(UiStr::StyleGradient, lang),
+        Tr(UiStr::StylePill, lang), Tr(UiStr::StyleOutline, lang)
+    });
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_THEME, {
+        Tr(UiStr::ThemeRainbow, lang), Tr(UiStr::ThemeMorandi, lang),
+        Tr(UiStr::ThemeBiz, lang), Tr(UiStr::ThemeNeon, lang), Tr(UiStr::ThemeMono, lang)
+    });
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_BG_MODE, {
+        Tr(UiStr::BgFollowSys, lang), Tr(UiStr::BgLight, lang),
+        Tr(UiStr::BgDark, lang), Tr(UiStr::BgCustom, lang)
+    });
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_SEG_LABEL, {
+        Tr(UiStr::SegNamePct, lang), Tr(UiStr::SegNameSize, lang),
+        Tr(UiStr::SegSizePct, lang), Tr(UiStr::SegNameOnly, lang)
+    });
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_LABEL_MODE, {
+        Tr(UiStr::LblModeAuto, lang), Tr(UiStr::LblModeFixed, lang)
+    });
+
+    setTxt(IDC_LBL_DOCK,         UiStr::LblDock);
+    setTxt(IDC_LBL_SET_THEME,    UiStr::LblSetTheme);
+    setTxt(IDC_LBL_LANG,         UiStr::LblLang);
+    setTxt(IDC_LBL_LCLICK,       UiStr::LblLClick);
+    setTxt(IDC_LBL_MCLICK,       UiStr::LblMClick);
+    setTxt(IDC_LBL_RCLICK,       UiStr::LblRClick);
+    setTxt(IDC_CHK_AUTO_START,   UiStr::ChkAutoStart);
+    setTxt(IDC_CHK_IGN_HIDDEN,   UiStr::ChkIgnHidden);
+    setTxt(IDC_CHK_IGN_SYSTEM,   UiStr::ChkIgnSystem);
+    setTxt(IDC_LBL_IGN_PRESET,   UiStr::LblIgnPreset);
+    setTxt(IDC_BTN_ADD_PRESET,   UiStr::BtnAddPreset);
+    setTxt(IDC_LBL_IGNORE_PATHS, UiStr::LblIgnorePaths);
+    setTxt(IDC_BTN_ADD_CUR_IGN,  UiStr::BtnAddCurIgn);
+    setTxt(IDC_BTN_CLEAR_IGN,    UiStr::BtnClearIgn);
+    setTxt(IDC_LBL_IGNORE_HINT,  UiStr::LblIgnoreHint);
+
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_BOTTOM_DOCK, {
+        Tr(UiStr::DockInner, lang), Tr(UiStr::DockOuter, lang)
+    });
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_SET_THEME, {
+        Tr(UiStr::BgFollowSys, lang), Tr(UiStr::BgLight, lang), Tr(UiStr::BgDark, lang)
+    });
+    auto acts = {
+        Tr(UiStr::ActOpen, lang), Tr(UiStr::ActRatioPopup, lang), Tr(UiStr::ActQuickMenu, lang),
+        Tr(UiStr::ActNativeMenu, lang), Tr(UiStr::ActCopyPath, lang), Tr(UiStr::ActLocate, lang), Tr(UiStr::ActNone, lang)
+    };
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_LCLICK_MODE, acts);
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_MCLICK_MODE, acts);
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_RCLICK_MODE, acts);
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_IGN_PRESET, {
+        Tr(UiStr::PresetSys, lang), Tr(UiStr::PresetDev, lang), Tr(UiStr::PresetTemp, lang),
+        Tr(UiStr::PresetProg, lang), Tr(UiStr::PresetHidden, lang)
+    });
+
+    setTxt(IDC_CHK_FILE_INFO,   UiStr::ChkFileInfo);
+    setTxt(IDC_CHK_FOLDER_INFO, UiStr::ChkFolderInfo);
+    setTxt(IDC_LBL_PROP_HINT,   UiStr::LblPropHint);
+    HWND hList = GetDlgItem(hwnd, IDC_LIST_PROP_ORDER);
+    if (hList) {
+        int cnt = ListView_GetItemCount(hList);
+        for (int i = 0; i < cnt; ++i) {
+            LVITEMW item{};
+            item.mask  = LVIF_PARAM;
+            item.iItem = i;
+            if (ListView_GetItem(hList, &item)) {
+                int propId = static_cast<int>(item.lParam);
+                LVITEMW upd{};
+                upd.mask    = LVIF_TEXT;
+                upd.iItem   = i;
+                upd.pszText = const_cast<LPWSTR>(GetPropFieldDisplayName(propId, lang));
+                ListView_SetItem(hList, &upd);
+            }
+        }
+    }
+
+    const UiStr iconLbls[6] = {
+        UiStr::LblIcon0, UiStr::LblIcon1, UiStr::LblIcon2,
+        UiStr::LblIcon3, UiStr::LblIcon4, UiStr::LblIcon5
+    };
+    for (int i = 0; i < 6; ++i) {
+        setTxt(IDC_LBL_ICON_0 + i, iconLbls[i]);
+        setTxt(IDC_BTN_BROWSE_APP + i, UiStr::BtnBrowse);
+    }
+    setTxt(IDC_BTN_IMPORT_CFG, UiStr::BtnImportCfg);
+    setTxt(IDC_BTN_EXPORT_CFG, UiStr::BtnExportCfg);
+    setTxt(IDC_BTN_RESET,      UiStr::BtnReset);
+    setTxt(IDC_BTN_OPEN_LOGS,  UiStr::BtnOpenLogs);
+
+    setTxt(IDC_LBL_LIVE_HINT, UiStr::LblLiveHint);
+    setTxt(IDC_BTN_SAVE,      UiStr::BtnSaveClose);
+    setTxt(IDC_BTN_CANCEL,    UiStr::BtnCancel);
+
+    g_app.populatingSettings = prevPop;
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
 void PopulateSettingsControls(HWND hwnd, const UserSettings& cur) {
     g_app.populatingSettings = true;
 
@@ -3907,6 +4359,7 @@ void PopulateSettingsControls(HWND hwnd, const UserSettings& cur) {
     SendDlgItemMessageW(hwnd, IDC_COMBO_RCLICK_MODE, CB_SETCURSEL, cur.rightClickMode, 0);
     SendDlgItemMessageW(hwnd, IDC_COMBO_SEG_LABEL,   CB_SETCURSEL, cur.segLabelMode, 0);
     SendDlgItemMessageW(hwnd, IDC_COMBO_SET_THEME,   CB_SETCURSEL, cur.settingsTheme, 0);
+    SendDlgItemMessageW(hwnd, IDC_COMBO_LANG,        CB_SETCURSEL, std::clamp(cur.uiLanguage, 0, kUiLangCount - 1), 0);
     CheckDlgButton(hwnd, IDC_CHK_AUTO_START, cur.autoStart ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd, IDC_CHK_IGN_HIDDEN, cur.ignoreHiddenItems ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd, IDC_CHK_IGN_SYSTEM, cur.ignoreSystemItems ? BST_CHECKED : BST_UNCHECKED);
@@ -3963,6 +4416,7 @@ UserSettings ReadSettingsFromControls(HWND hwnd) {
     s.rightClickMode    = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_RCLICK_MODE, CB_GETCURSEL, 0, 0)), 0, 6);
     s.segLabelMode      = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_SEG_LABEL,   CB_GETCURSEL, 0, 0)), 0, 3);
     s.settingsTheme     = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_SET_THEME,   CB_GETCURSEL, 0, 0)), 0, 2);
+    s.uiLanguage        = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_LANG,        CB_GETCURSEL, 0, 0)), 0, kUiLangCount - 1);
     s.autoStart         = (IsDlgButtonChecked(hwnd, IDC_CHK_AUTO_START) == BST_CHECKED);
     s.ignoreHiddenItems = (IsDlgButtonChecked(hwnd, IDC_CHK_IGN_HIDDEN) == BST_CHECKED);
     s.ignoreSystemItems = (IsDlgButtonChecked(hwnd, IDC_CHK_IGN_SYSTEM) == BST_CHECKED);
@@ -4003,6 +4457,7 @@ UserSettings ReadSettingsFromControls(HWND hwnd) {
 }
 
 void ApplySettingsLive(const UserSettings& s, bool persistToDisk) {
+    g_uiLang.store(std::clamp(s.uiLanguage, 0, kUiLangCount - 1), std::memory_order_relaxed);
     {
         std::unique_lock lock(g_app.settingsMutex);
         g_app.settings = s;
@@ -4019,6 +4474,11 @@ void ApplySettingsLive(const UserSettings& s, bool persistToDisk) {
     if (g_app.hwndBar && IsWindow(g_app.hwndBar)) {
         InvalidateRect(g_app.hwndBar, nullptr, FALSE);
         UpdateWindow(g_app.hwndBar);
+    }
+    if (g_app.subdirPopup.hwnd && IsWindow(g_app.subdirPopup.hwnd)) {
+        SetWindowTextW(g_app.subdirPopup.hwnd, TrCur(UiStr::PopupWindowTitle));
+        InvalidateRect(g_app.subdirPopup.hwnd, nullptr, FALSE);
+        UpdateWindow(g_app.subdirPopup.hwnd);
     }
     if (g_app.wakeBgEvent) SetEvent(g_app.wakeBgEvent);
 }
@@ -4171,9 +4631,16 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             HWND cbDock = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_BOTTOM_DOCK);
             for (const auto* s : { L"底部内嵌", L"底部外贴" }) SendMessageW(cbDock, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
 
-            addCtrl(L"STATIC", L"界面主题:", 0, IDC_LBL_SET_THEME);
+            addCtrl(L"STATIC", L"UI Theme:", 0, IDC_LBL_SET_THEME);
             HWND cbSetTheme = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_SET_THEME);
-            for (const auto* s : { L"跟随系统", L"浅色", L"深色" }) SendMessageW(cbSetTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+            for (const auto* s : { L"Follow System", L"Light", L"Dark" }) SendMessageW(cbSetTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+
+            addCtrl(L"STATIC", L"Language:", 0, IDC_LBL_LANG);
+            HWND cbLang = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_LANG);
+            const wchar_t* kLangNames[kUiLangCount] = {
+                L"English", L"简体中文", L"繁體中文", L"日本語", L"한국어", L"Español"
+            };
+            for (const auto* ln : kLangNames) SendMessageW(cbLang, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(ln));
 
             const wchar_t* kUnifiedMouseActions[7] = {
                 L"打开目录 / 文件", L"目录占比视图", L"快捷菜单",
@@ -4253,6 +4720,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             addCtrl(L"BUTTON", L"取消",       0, IDC_BTN_CANCEL);
 
             PopulateSettingsControls(hwnd, cur);
+            RefreshSettingsWindowLanguage(hwnd, cur.uiLanguage);
             ApplySettingsWindowTheme(hwnd, cur.settingsTheme);
             UpdateSettingsTabVisibility(hwnd, 0);
             LayoutSettingsWindow(hwnd);
@@ -4367,8 +4835,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         case WM_GETMINMAXINFO: {
             float sc = GetDpiScale(hwnd);
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = ScalePx(580, sc);
-            mmi->ptMinTrackSize.y = ScalePx(495, sc);
+            mmi->ptMinTrackSize.x = ScalePx(600, sc);
+            mmi->ptMinTrackSize.y = ScalePx(520, sc);
             return 0;
         }
 
@@ -4488,6 +4956,11 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 int tm = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_SET_THEME, CB_GETCURSEL, 0, 0));
                 ApplySettingsWindowTheme(hwnd, tm);
                 if (!g_app.populatingSettings) ApplySettingsLive(ReadSettingsFromControls(hwnd), false);
+            } else if (id == IDC_COMBO_LANG && code == CBN_SELCHANGE) {
+                int newLang = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_LANG, CB_GETCURSEL, 0, 0)), 0, kUiLangCount - 1);
+                g_uiLang.store(newLang, std::memory_order_relaxed);
+                RefreshSettingsWindowLanguage(hwnd, newLang);
+                if (!g_app.populatingSettings) ApplySettingsLive(ReadSettingsFromControls(hwnd), false);
             } else if (id == IDC_BTN_PICK_BG_COLOR) {
                 if (PickColorDialog(hwnd, g_app.editBgColor)) {
                     SendDlgItemMessageW(hwnd, IDC_COMBO_BG_MODE, CB_SETCURSEL, 3, 0);
@@ -4562,6 +5035,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             } else if (id == IDC_BTN_RESET) {
                 UserSettings def{};
                 PopulateSettingsControls(hwnd, def);
+                RefreshSettingsWindowLanguage(hwnd, def.uiLanguage);
                 ApplySettingsWindowTheme(hwnd, def.settingsTheme);
                 ApplySettingsLive(def, false);
             } else if (id == IDC_BTN_EXPORT_CFG) {
@@ -4570,14 +5044,14 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 OPENFILENAMEW ofn{};
                 ofn.lStructSize = sizeof(ofn);
                 ofn.hwndOwner   = hwnd;
-                ofn.lpstrFilter = L"配置文件 (*.ini)\0*.ini\0所有文件 (*.*)\0*.*\0";
+                ofn.lpstrFilter = TrCur(UiStr::FilterIni);
                 ofn.lpstrFile   = pathBuf;
                 ofn.nMaxFile    = MAX_PATH;
                 ofn.lpstrDefExt = L"ini";
                 ofn.Flags       = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
                 if (GetSaveFileNameW(&ofn)) {
                     SaveUserSettingsTo(ReadSettingsFromControls(hwnd), pathBuf);
-                    MessageBoxW(hwnd, L"配置已导出。", L"FolderSizeBar", MB_OK | MB_ICONINFORMATION);
+                    MessageBoxW(hwnd, TrCur(UiStr::MsgConfigExported), L"FolderSizeBar", MB_OK | MB_ICONINFORMATION);
                 }
             } else if (id == IDC_BTN_IMPORT_CFG) {
                 ScopedSettingsModal modalGuard;
@@ -4585,13 +5059,14 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 OPENFILENAMEW ofn{};
                 ofn.lStructSize = sizeof(ofn);
                 ofn.hwndOwner   = hwnd;
-                ofn.lpstrFilter = L"配置文件 (*.ini)\0*.ini\0所有文件 (*.*)\0*.*\0";
+                ofn.lpstrFilter = TrCur(UiStr::FilterIni);
                 ofn.lpstrFile   = pathBuf;
                 ofn.nMaxFile    = MAX_PATH;
                 ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
                 if (GetOpenFileNameW(&ofn)) {
                     UserSettings loaded = LoadUserSettingsFrom(pathBuf);
                     PopulateSettingsControls(hwnd, loaded);
+                    RefreshSettingsWindowLanguage(hwnd, loaded.uiLanguage);
                     ApplySettingsWindowTheme(hwnd, loaded.settingsTheme);
                     ApplySettingsLive(loaded, false);
                 }
@@ -4661,11 +5136,11 @@ void OpenSettingsWindow() {
         clsRegistered = true;
     }
 
-    int baseW = 640, baseH = 520;
+    int baseW = 660, baseH = 540;
     {
         std::shared_lock lock(g_app.settingsMutex);
-        baseW = std::max(580, g_app.settings.settingsWinW);
-        baseH = std::max(495, g_app.settings.settingsWinH);
+        baseW = std::max(600, g_app.settings.settingsWinW);
+        baseH = std::max(520, g_app.settings.settingsWinH);
     }
     HWND refWin = g_app.targetExplorer.load();
     if (!refWin || !IsWindow(refWin)) refWin = FindAnyVisibleExplorerWindow(false);
@@ -4678,7 +5153,7 @@ void OpenSettingsWindow() {
     g_app.hwndSettings = CreateWindowExW(
         0,
         L"FolderSizeBarSettingsClassV24",
-        L"FolderSizeBar 设置",
+        TrCur(UiStr::SettingsTitle),
         WS_OVERLAPPEDWINDOW,
         std::max(20, (sw - winW) / 2), std::max(20, (sh - winH) / 2), winW, winH,
         nullptr, nullptr, g_app.hInstance, nullptr
@@ -4785,11 +5260,11 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         newHover = static_cast<int>(i);
                         const auto& seg = g_app.segments[i];
                         std::wostringstream oss;
-                        oss << (seg.isOthers ? L"" : (seg.isDirectory ? L"[文件夹] " : L"[文件] "))
-                            << seg.name << L"\n大小: " << FormatBytes(seg.size)
+                        oss << (seg.isOthers ? L"" : (seg.isDirectory ? TrCur(UiStr::PrefixFolder) : TrCur(UiStr::PrefixFile)))
+                            << seg.name << TrCur(UiStr::TipSizeLabel) << FormatBytes(seg.size)
                             << L" (" << std::fixed << std::setprecision(1) << (seg.ratio * 100.0f) << L"%)";
                         if (!seg.isOthers) {
-                            oss << (seg.isDirectory ? L"\n左键打开 · 右键更多操作" : L"\n右键更多操作");
+                            oss << (seg.isDirectory ? TrCur(UiStr::TipDirHint) : TrCur(UiStr::TipFileHint));
                         }
                         tip = oss.str();
                         break;
@@ -4886,10 +5361,10 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             GetCursorPos(&pt);
             if (g_app.leftLabelRect.Contains(x, y) && !g_app.uiData.currentPath.empty()) {
                 HMENU menu = CreatePopupMenu();
-                AppendMenuW(menu, MF_STRING, kMenuRefreshDrive,     L"刷新当前盘索引");
-                AppendMenuW(menu, MF_STRING, kMenuIgnoreCurrentDir, L"忽略当前目录");
+                AppendMenuW(menu, MF_STRING, kMenuRefreshDrive,     TrCur(UiStr::MenuRefreshDrive));
+                AppendMenuW(menu, MF_STRING, kMenuIgnoreCurrentDir, TrCur(UiStr::MenuIgnoreCurDir));
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, kMenuSettings,         L"设置...");
+                AppendMenuW(menu, MF_STRING, kMenuSettings,         TrCur(UiStr::MenuSettings));
                 g_app.keepBarAliveUntilMs = GetTickCount64() + 500;
                 SetForegroundWindow(hwnd);
                 TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
@@ -4912,13 +5387,13 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 GetCursorPos(&pt);
                 HMENU menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING | (g_app.barEnabled.load() ? MF_CHECKED : 0),
-                            kMenuToggleBar, L"启用空间条 (Alt+Shift+S)");
-                AppendMenuW(menu, MF_STRING, kMenuRefreshDrive, L"刷新当前盘索引");
-                AppendMenuW(menu, MF_STRING, kMenuIgnoreCurrentDir, L"忽略当前目录");
-                AppendMenuW(menu, MF_STRING, kMenuSettings, L"设置...");
-                AppendMenuW(menu, MF_STRING, kMenuExportDiag, L"导出诊断日志");
+                            kMenuToggleBar, TrCur(UiStr::MenuToggleBar));
+                AppendMenuW(menu, MF_STRING, kMenuRefreshDrive, TrCur(UiStr::MenuRefreshDrive));
+                AppendMenuW(menu, MF_STRING, kMenuIgnoreCurrentDir, TrCur(UiStr::MenuIgnoreCurDir));
+                AppendMenuW(menu, MF_STRING, kMenuSettings, TrCur(UiStr::MenuSettings));
+                AppendMenuW(menu, MF_STRING, kMenuExportDiag, TrCur(UiStr::MenuExportDiag));
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, kMenuExit, L"退出");
+                AppendMenuW(menu, MF_STRING, kMenuExit, TrCur(UiStr::MenuExit));
                 SetForegroundWindow(hwnd);
                 TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
                 PostMessageW(hwnd, WM_NULL, 0, 0);
@@ -5018,6 +5493,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_app.hInstance = hInstance;
     g_app.cachedSysDark.store(QuerySystemDarkModeRegistry());
     g_app.settings = LoadUserSettings();
+    g_uiLang.store(std::clamp(g_app.settings.uiLanguage, 0, kUiLangCount - 1), std::memory_order_relaxed);
     PushDiagEvent(L"FolderSizeBar v2.0 启动");
 
     Gdiplus::GdiplusStartupInput gdipInput{};
@@ -5069,7 +5545,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_app.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_app.nid.uCallbackMessage = WM_TRAYICON;
     g_app.nid.hIcon = g_app.iconManager.GetTrayIcon(AppVisualState::Idle);
-    wcscpy_s(g_app.nid.szTip, L"FolderSizeBar · 双击打开设置");
+    wcscpy_s(g_app.nid.szTip, TrCur(UiStr::TrayInitTip));
     Shell_NotifyIconW(NIM_ADD, &g_app.nid);
 
     g_app.wakeBgEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
