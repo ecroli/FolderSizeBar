@@ -71,15 +71,6 @@ Or compile directly:
 cl /nologo /utf-8 /std:c++20 /O2 /EHsc /W4 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX FolderSizeBar_App.cpp /Fe:FolderSizeBar.exe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib comctl32.lib comdlg32.lib dwmapi.lib uxtheme.lib shlwapi.lib d2d1.lib dwrite.lib windowscodecs.lib advapi32.lib
 ```
 
-## File Structure
-- `FolderSizeBar_App.cpp` — Complete Win32/Direct2D UI, 6-language i18n engine, Settings window, 4-view popup, tray icon, and crash guardian.
-- `mft_volume_engine.h` — Header-only NTFS `$Mft` + USN Journal real-time indexing engine.
-- `FolderSizeBar.manifest` — Windows 10/11 Per-Monitor DPI v2 & Common Controls v6 manifest.
-- `build_consumer.bat` — Local one-click MSVC x64 build script.
-- `.github/workflows/build-windows-exe.yml` — Hardened GitHub Actions CI workflow with concurrency control and timeouts.
-
----
-
 <a id="简体中文"></a>
 
 # 简体中文
