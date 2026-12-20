@@ -70,7 +70,8 @@
 namespace {
 
 constexpr UINT     WM_TRAYICON       = WM_APP + 1;
-constexpr UINT     WM_APP_DATA_READY = WM_APP + 2;
+constexpr UINT     WM_APP_DATA_READY      = WM_APP + 2;
+constexpr UINT     WM_APP_DEFERRED_MCLICK = WM_APP + 3;
 constexpr UINT_PTR kTimerTabWatchId  = 1002;
 constexpr UINT_PTR kTimerHeartbeatId = 1003;
 constexpr UINT     kTrayIconId       = 1;
@@ -926,7 +927,7 @@ public:
         for (wchar_t l : extLetters) ReleaseDrive(l);
     }
 
-    int QueryTop(const std::wstring& path, uint64_t& outTotal, std::vector<fsbar::engine::ChildEntry>& outEntries, size_t maxItems = 16) {
+    int QueryTop(const std::wstring& path, uint64_t& outTotal, std::vector<fsbar::engine::ChildEntry>& outEntries, size_t maxItems = 16, bool allowExternalScan = true) {
         if (path.size() < 2 || path[1] != L':' || !std::iswalpha(path[0])) return 2;
         wchar_t letter = static_cast<wchar_t>(std::towupper(path[0]));
 
@@ -937,9 +938,9 @@ public:
             if (it != volumes_.end()) eng = it->second;
         }
 
-        // 若为未索引的 NTFS 外接/移动硬盘，按需触发一次性快照扫描（扫完立即关闭句柄）
+        // 若为未索引的 NTFS 外接/移动硬盘，仅在用户实际进入目录时才按需后台低 I/O 扫描（选中盘符不触发）
         if (!eng) {
-            if (TryStartOnDemandExternalScan(letter)) return 1;
+            if (allowExternalScan && TryStartOnDemandExternalScan(letter)) return 1;
             return 2;
         }
         if (!eng->IsReady()) return 1;
@@ -1015,8 +1016,19 @@ private:
         }
         extScanBusy_.store(true);
         extScanWorker_ = std::thread([this, eng, letter]() {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            // 先让出 450ms 给资源管理器完成外接硬盘首次目录枚举，再以内核最低磁盘 I/O 优先级后台扫描
+            for (int i = 0; i < 9 && !stopRequested_.load(); ++i) Sleep(50);
+            if (stopRequested_.load()) {
+                std::unique_lock lock(rwLock_);
+                auto it = volumes_.find(letter);
+                if (it != volumes_.end() && it->second == eng) volumes_.erase(it);
+                extScanBusy_.store(false);
+                return;
+            }
+            BOOL bgMode = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+            if (!bgMode) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
             bool ok = eng->InitializeAndScan();
+            if (bgMode) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
             // 外接盘在 InitializeAndScan 内已立即关闭卷句柄；若失败则移除占位项
             if (!ok) {
                 std::unique_lock lock(rwLock_);
@@ -1418,6 +1430,7 @@ struct AppState {
     bool                  populatingSettings = false;
     bool                  settingsSaved      = false;
     bool                  settingsModalOpen  = false;
+    uint64_t              keepBarAliveUntilMs = 0;
     int                   settingsActiveTab  = 0;
     HFONT                 settingsUiFont     = nullptr;
     int                   hoveredIdx      = -2;
@@ -2358,7 +2371,19 @@ LRESULT CALLBACK SubdirPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
 
         case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE) DestroyWindow(hwnd);
+            if (LOWORD(wParam) == WA_INACTIVE) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                if (g_app.hwndBar && IsWindow(g_app.hwndBar)) {
+                    RECT barRc{};
+                    GetWindowRect(g_app.hwndBar, &barRc);
+                    if (PtInRect(&barRc, pt)) {
+                        // 用户正在连续点击空间条，保护空间条不因弹窗销毁时的瞬时焦点切换而消失
+                        g_app.keepBarAliveUntilMs = GetTickCount64() + 600;
+                    }
+                }
+                DestroyWindow(hwnd);
+            }
             return 0;
 
         case WM_DESTROY:
@@ -2369,6 +2394,7 @@ LRESULT CALLBACK SubdirPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 }
 
 void ShowSubdirVisualPopup(const std::wstring& dirPath, POINT anchorPt, int initialMode = 0) {
+    g_app.keepBarAliveUntilMs = GetTickCount64() + 600;
     if (g_app.subdirPopup.hwnd && IsWindow(g_app.subdirPopup.hwnd)) DestroyWindow(g_app.subdirPopup.hwnd);
 
     ReloadSubdirPopupData(dirPath, initialMode);
@@ -2425,8 +2451,15 @@ void ShowNativeShellContextMenu(HWND owner, const std::wstring& fullPath, POINT 
             HMENU hMenu = CreatePopupMenu();
             if (hMenu) {
                 if (SUCCEEDED(pCm->QueryContextMenu(hMenu, 0, 1, 0x7FFF, CMF_NORMAL))) {
+                    g_app.keepBarAliveUntilMs = GetTickCount64() + 500;
                     SetForegroundWindow(owner);
                     UINT cmd = TrackPopupMenuEx(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, owner, nullptr);
+                    PostMessageW(owner, WM_NULL, 0, 0);
+                    if (cmd == 0 && (GetAsyncKeyState(VK_MBUTTON) & 0x8000)) {
+                        POINT curPt{};
+                        GetCursorPos(&curPt);
+                        PostMessageW(owner, WM_APP_DEFERRED_MCLICK, static_cast<WPARAM>(curPt.x), static_cast<LPARAM>(curPt.y));
+                    }
                     if (cmd > 0) {
                         CMINVOKECOMMANDINFOEX ici{};
                         ici.cbSize   = sizeof(ici);
@@ -2508,9 +2541,17 @@ void ShowSegmentQuickMenu(HWND hwnd, const BarSegment& seg, POINT screenPt) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kSegMenuNativeShell, L"系统右键菜单...");
 
+    g_app.keepBarAliveUntilMs = GetTickCount64() + 500;
     SetForegroundWindow(hwnd);
     UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, screenPt.x, screenPt.y, 0, hwnd, nullptr);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+    if (cmd == 0 && (GetAsyncKeyState(VK_MBUTTON) & 0x8000)) {
+        POINT curPt{};
+        GetCursorPos(&curPt);
+        PostMessageW(hwnd, WM_APP_DEFERRED_MCLICK, static_cast<WPARAM>(curPt.x), static_cast<LPARAM>(curPt.y));
+        return;
+    }
 
     if (cmd == kSegMenuVisualChart && seg.isDirectory) {
         ShowSubdirVisualPopup(seg.fullPath, screenPt, 0);
@@ -2726,7 +2767,7 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
     RECT workRc = expRc;
     if (GetMonitorInfoW(hMon, &mi)) workRc = mi.rcWork;
 
-    bool isMax = !previewOnSettings && (IsZoomed(anchorHwnd) != FALSE);
+    bool isMax = (IsZoomed(anchorHwnd) != FALSE);
     RECT refRc = expRc;
     if (isMax) {
         refRc.left   = std::max(expRc.left, workRc.left);
@@ -2737,11 +2778,46 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
 
     int barW = std::max(ScalePx(280, dpiScale), static_cast<int>(refRc.right - refRc.left) - 2);
     int left = refRc.left + 1;
-    int top  = previewOnSettings
-        ? (refRc.bottom + 6)
-        : ((dockMode == 0) ? (refRc.bottom - barH - 1) : (refRc.bottom + 1));
-    if (top + barH > workRc.bottom) top = std::max(workRc.top, previewOnSettings ? (refRc.top - barH - 6) : (workRc.bottom - barH));
+    int top  = 0;
+    if (previewOnSettings) {
+        if (isMax) {
+            // 设置窗口最大化/全屏时，固定贴靠在底部预留预览带内，绝不跳到顶部遮挡标签栏和按钮
+            top = refRc.bottom - barH - 2;
+        } else {
+            top = refRc.bottom + 6;
+            if (top + barH > workRc.bottom) {
+                if (refRc.top - barH - 6 >= workRc.top) top = refRc.top - barH - 6;
+                else top = workRc.bottom - barH;
+            }
+        }
+    } else {
+        top = (dockMode == 0) ? (refRc.bottom - barH - 1) : (refRc.bottom + 1);
+        if (top + barH > workRc.bottom) top = std::max(workRc.top, workRc.bottom - barH);
+    }
     if (top < workRc.top) top = workRc.top;
+
+    // 计算普通层 Z 序位置：紧贴在宿主窗口正上方而不使用 HWND_TOPMOST，确保资源管理器右键菜单永远浮于空间条之上
+    bool anchorTopmost = (GetWindowLongW(anchorHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    HWND insertAfter = HWND_TOP;
+    if (anchorTopmost) {
+        insertAfter = HWND_TOPMOST;
+    } else {
+        HWND above = GetWindow(anchorHwnd, GW_HWNDPREV);
+        while (above && (above == g_app.hwndBar || (GetWindowLongW(above, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0)) {
+            above = GetWindow(above, GW_HWNDPREV);
+        }
+        insertAfter = above ? above : HWND_TOP;
+    }
+
+    // 检查空间条当前是否落在了宿主窗口下方，若是则需要刷新 Z 序
+    bool zNeedsFix = false;
+    if (g_app.barVisible) {
+        bool barAboveAnchor = false;
+        for (HWND w = GetWindow(anchorHwnd, GW_HWNDPREV); w != nullptr; w = GetWindow(w, GW_HWNDPREV)) {
+            if (w == g_app.hwndBar) { barAboveAnchor = true; break; }
+        }
+        if (!barAboveAnchor) zNeedsFix = true;
+    }
 
     RECT newRc{ left, top, left + barW, top + barH };
     int oldW = g_app.lastBarRect.right - g_app.lastBarRect.left;
@@ -2752,9 +2828,12 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
                  newRc.top  != g_app.lastBarRect.top ||
                  sizeChanged;
 
-    if (moved || forceRepaint) {
+    if (moved || forceRepaint || zNeedsFix) {
+        if (!anchorTopmost && (GetWindowLongW(g_app.hwndBar, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+            SetWindowPos(g_app.hwndBar, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
         SetWindowPos(
-            g_app.hwndBar, HWND_TOPMOST,
+            g_app.hwndBar, insertAfter,
             newRc.left, newRc.top, barW, barH,
             SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW
         );
@@ -2798,6 +2877,13 @@ void CheckActiveExplorerAndTabOnUiThread() {
     if (!explorerHwnd || !IsWindow(explorerHwnd) || IsIconic(explorerHwnd)) {
         if (settingsActive && ownFg) {
             SyncBarPositionImmediate(nullptr, true);
+            return;
+        }
+        // 连续中键/右键操作触发的短暂焦点过渡期（或 fg 暂为 NULL），若原资源管理器仍可见则保持空间条不消失
+        HWND prevValidExp = g_app.targetExplorer.load();
+        bool inGrace = (fg == nullptr) || (GetTickCount64() < g_app.keepBarAliveUntilMs);
+        if (inGrace && prevValidExp && IsWindow(prevValidExp) && IsWindowVisible(prevValidExp) && !IsIconic(prevValidExp)) {
+            SyncBarPositionImmediate(prevValidExp, false);
             return;
         }
         g_app.targetExplorer.store(nullptr);
@@ -2904,7 +2990,8 @@ void BackgroundDataLoop() {
         if (selItem.valid && selItem.isDirectory) {
             uint64_t dirSz = 0;
             std::vector<fsbar::engine::ChildEntry> dummy;
-            if (g_app.volumes.QueryTop(selItem.fullPath, dirSz, dummy, 1) == 0) {
+            // 单击选中目录/盘符时绝不触发外接盘 MFT 扫描，避免抢占资源管理器打开移动硬盘的磁盘 I/O
+            if (g_app.volumes.QueryTop(selItem.fullPath, dirSz, dummy, 1, false) == 0) {
                 selItem.itemSize  = dirSz;
                 selItem.sizeKnown = true;
             }
@@ -3583,9 +3670,16 @@ void LayoutSettingsWindow(HWND hwnd) {
 
     const int pad     = S(10);
     const int footerH = S(42);
+    int maxBottomReserve = 0;
+    if (IsZoomed(hwnd)) {
+        int barHBase = 36;
+        { std::shared_lock lock(g_app.settingsMutex); barHBase = g_app.settings.barHeight; }
+        maxBottomReserve = std::max(S(28), S(barHBase)) + S(8);
+    }
+    const int effH    = std::max(S(300), ch - maxBottomReserve);
     const int tabTop  = pad;
     const int tabW    = std::max(S(300), cw - pad * 2);
-    const int tabH    = std::max(S(240), ch - footerH - pad * 2);
+    const int tabH    = std::max(S(240), effH - footerH - pad * 2);
 
     // 先定位 TabControl，再用 TabCtrl_AdjustRect 获取精确内页区域，杜绝任意拉伸时的边缘重叠
     HWND hTab = GetDlgItem(hwnd, IDC_TAB_SETTINGS);
@@ -3768,7 +3862,7 @@ void LayoutSettingsWindow(HWND hwnd) {
     mv(IDC_BTN_OPEN_LOGS,  ix + (mBtnW + S(8)) * 3, mBtnY, mBtnW, mBtnH);
 
     // ---------- 底部固定操作栏 ----------
-    int fy = ch - footerH + S(6);
+    int fy = effH - footerH + S(6);
     int hintW = std::max(S(120), cw - pad * 2 - S(206));
     mv(IDC_LBL_LIVE_HINT, pad, fy + S(7), hintW, S(18));
     mv(IDC_BTN_CANCEL,    cw - pad - S(84),  fy, S(84),  S(30));
@@ -4743,7 +4837,12 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_MBUTTONDOWN:
+            g_app.keepBarAliveUntilMs = GetTickCount64() + 600;
+            return 0;
+
         case WM_MBUTTONUP: {
+            g_app.keepBarAliveUntilMs = GetTickCount64() + 600;
             float x = static_cast<float>(LOWORD(lParam));
             float y = static_cast<float>(HIWORD(lParam));
             POINT pt{};
@@ -4751,6 +4850,22 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             for (const auto& seg : g_app.segments) {
                 if (seg.rect.Contains(x, y) && !seg.isOthers) {
                     HandleSegmentMiddleClick(hwnd, seg, pt);
+                    break;
+                }
+            }
+            return 0;
+        }
+
+        case WM_APP_DEFERRED_MCLICK: {
+            g_app.keepBarAliveUntilMs = GetTickCount64() + 600;
+            POINT screenPt{ static_cast<LONG>(wParam), static_cast<LONG>(lParam) };
+            POINT cliPt = screenPt;
+            ScreenToClient(hwnd, &cliPt);
+            float x = static_cast<float>(cliPt.x);
+            float y = static_cast<float>(cliPt.y);
+            for (const auto& seg : g_app.segments) {
+                if (seg.rect.Contains(x, y) && !seg.isOthers) {
+                    HandleSegmentMiddleClick(hwnd, seg, screenPt);
                     break;
                 }
             }
@@ -4775,8 +4890,10 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 AppendMenuW(menu, MF_STRING, kMenuIgnoreCurrentDir, L"忽略当前目录");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(menu, MF_STRING, kMenuSettings,         L"设置...");
+                g_app.keepBarAliveUntilMs = GetTickCount64() + 500;
                 SetForegroundWindow(hwnd);
                 TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
+                PostMessageW(hwnd, WM_NULL, 0, 0);
                 DestroyMenu(menu);
                 return 0;
             }
@@ -4804,6 +4921,7 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 AppendMenuW(menu, MF_STRING, kMenuExit, L"退出");
                 SetForegroundWindow(hwnd);
                 TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
+                PostMessageW(hwnd, WM_NULL, 0, 0);
                 DestroyMenu(menu);
             } else if (lParam == WM_LBUTTONDBLCLK) {
                 OpenSettingsWindow();
@@ -4917,7 +5035,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     RegisterClassExW(&wc);
 
     g_app.hwndBar = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         wc.lpszClassName, L"FolderSizeBar",
         WS_POPUP,
         0, 0, 400, g_app.settings.barHeight,
