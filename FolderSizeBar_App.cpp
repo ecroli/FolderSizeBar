@@ -588,7 +588,7 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
         return;
     }
 
-    int barH = kBarHeightBase;
+    int barH = 36;
     {
         std::shared_lock lock(g_app.settingsMutex);
         barH = g_app.settings.barHeight;
@@ -819,8 +819,9 @@ void UpdateNativeTooltip(const std::wstring& text) {
 
     TOOLINFOW ti{};
     ti.cbSize   = sizeof(ti);
+    ti.uFlags   = TTF_IDISHWND;
     ti.hwnd     = g_app.hwndBar;
-    ti.uId      = 1;
+    ti.uId      = reinterpret_cast<UINT_PTR>(g_app.hwndBar);
     ti.lpszText = const_cast<LPWSTR>(text.c_str());
     SendMessageW(g_app.hwndTooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
 }
@@ -1030,9 +1031,12 @@ void PaintBar(HWND hwnd) {
 LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE: {
-            HFONT hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                      CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+            static HFONT hFont = nullptr;
+            if (!hFont) {
+                hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                    CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+            }
             UserSettings cur{};
             {
                 std::shared_lock lock(g_app.settingsMutex);
@@ -1274,7 +1278,7 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (LOWORD(wParam) == kMenuSettings) {
                 OpenSettingsWindow();
             } else if (LOWORD(wParam) == kMenuExportDiag) {
-                std::wstring report = WriteDiagnosticReport(L"ManualDiag");
+                WriteDiagnosticReport(L"ManualDiag");
                 ShellExecuteW(nullptr, L"open", GetLogsDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             } else if (LOWORD(wParam) == kMenuExit) {
                 DestroyWindow(hwnd);
@@ -1370,7 +1374,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     DWORD hookFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     g_app.hookLocation   = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, WinEventProc, 0, 0, hookFlags);
     g_app.hookForeground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEventProc, 0, 0, hookFlags);
-    g_app.hookTabSelect  = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SELECTIONWITHIN, nullptr, WinEventProc, 0, 0, hookFlags);
+    g_app.hookTabSelect  = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE, nullptr, WinEventProc, 0, 0, hookFlags);
 
     SetTimer(g_app.hwndBar, kTimerTabWatchId, 250, nullptr);
     SetTimer(g_app.hwndBar, kTimerHeartbeatId, 1000, nullptr);
