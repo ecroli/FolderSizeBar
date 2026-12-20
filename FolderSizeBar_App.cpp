@@ -28,6 +28,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <exdisp.h>
+#include <dbt.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
 
@@ -178,11 +179,11 @@ enum PropFieldId : int {
 
 const wchar_t* GetPropFieldDisplayName(int propId) {
     switch (propId) {
-        case PROP_SIZE:     return L"大小 (含精确字节)";
-        case PROP_TYPE:     return L"文件 / 文件夹类型";
+        case PROP_SIZE:     return L"大小";
+        case PROP_TYPE:     return L"类型";
         case PROP_MODIFIED: return L"修改时间";
         case PROP_CREATED:  return L"创建时间";
-        case PROP_ATTRS:    return L"系统属性 (只读/隐藏/系统)";
+        case PROP_ATTRS:    return L"系统属性";
         case PROP_PATH:     return L"完整路径";
         default:            return L"未知属性";
     }
@@ -211,7 +212,7 @@ struct SharedCrashBreadcrumb {
 // 个性化配置结构 + INI 持久化
 // ----------------------------------------------------------------------------
 struct UserSettings {
-    std::wstring customIdleTitle        = L"空间条 (仅支持本地 NTFS 盘)";
+    std::wstring customIdleTitle        = L"空间条 · 仅支持 NTFS 卷";
 
     std::wstring fontNameCN             = L"Microsoft YaHei UI";
     std::wstring fontNameEN             = L"Segoe UI";
@@ -660,11 +661,15 @@ private:
 };
 
 // ----------------------------------------------------------------------------
-// 多卷后台引擎管理器（单线程顺序低优先级扫描，降低磁盘竞争与峰值内存）
+// 多卷后台引擎管理器（内置盘常驻实时监听，移动硬盘零句柄占用支持随时安全弹出）
 // ----------------------------------------------------------------------------
 class EmbeddedVolumeManager {
 public:
     ~EmbeddedVolumeManager() { StopAll(); }
+
+    void SetNotifyTargetHwnd(HWND hwnd) {
+        notifyHwnd_.store(hwnd, std::memory_order_release);
+    }
 
     void StartAll() {
         stopRequested_.store(false);
@@ -675,6 +680,8 @@ public:
             wchar_t letter = static_cast<wchar_t>(L'A' + i);
             std::wstring root = std::wstring(1, letter) + L":\\";
             if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) continue;
+            // 外接移动硬盘不随启动常驻挂载，打开对应目录时再按需快照扫描并立即释放句柄
+            if (fsbar::engine::IsExternalOrRemovableVolume(letter)) continue;
 
             wchar_t fsName[32] = {};
             if (!GetVolumeInformationW(root.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fsName, 32)) continue;
@@ -688,13 +695,14 @@ public:
             toScan.push_back(eng);
         }
 
-        // 单一后台低优先级线程顺序扫描各盘，避免多盘并发读造成磁盘与内存尖峰
+        // 单一后台低优先级线程顺序扫描内置盘，避免并发读造成磁盘与内存尖峰
         scanWorker_ = std::thread([this, list = std::move(toScan)]() {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             for (const auto& eng : list) {
                 if (stopRequested_.load()) break;
                 if (eng->InitializeAndScan() && !stopRequested_.load()) {
                     eng->StartUsnWatcher();
+                    RegisterVolumeNotify(eng->DriveLetter(), eng->GetNotifyHandle());
                 }
             }
         });
@@ -702,15 +710,70 @@ public:
 
     void StopAll() {
         stopRequested_.store(true);
+        {
+            std::shared_lock lock(rwLock_);
+            for (auto& [letter, eng] : volumes_) {
+                if (eng) eng->AbortAndReleaseHandles();
+            }
+        }
         if (scanWorker_.joinable()) scanWorker_.join();
+        {
+            std::lock_guard<std::mutex> lk(extThreadMutex_);
+            if (extScanWorker_.joinable()) extScanWorker_.join();
+        }
+        UnregisterAllNotifies();
         std::unique_lock lock(rwLock_);
         for (auto& [letter, eng] : volumes_) {
-            if (eng) eng->StopUsnWatcher();
+            if (eng) eng->AbortAndReleaseHandles();
         }
         volumes_.clear();
     }
 
-    int QueryTop(const std::wstring& path, uint64_t& outTotal, std::vector<fsbar::engine::ChildEntry>& outEntries, size_t maxItems = 16) const {
+    // 响应系统安全删除硬件 / 设备移除：立即中止扫描、关闭卷句柄并清理缓存
+    void ReleaseDrive(wchar_t letter) {
+        letter = static_cast<wchar_t>(std::towupper(letter));
+        UnregisterVolumeNotify(letter);
+        std::shared_ptr<fsbar::engine::NtfsVolumeEngine> eng;
+        {
+            std::unique_lock lock(rwLock_);
+            auto it = volumes_.find(letter);
+            if (it != volumes_.end()) {
+                eng = std::move(it->second);
+                volumes_.erase(it);
+            }
+        }
+        if (eng) {
+            eng->AbortAndReleaseHandles();
+        }
+    }
+
+    void ReleaseDriveByHandle(HANDLE hTarget) {
+        if (!hTarget || hTarget == INVALID_HANDLE_VALUE) return;
+        wchar_t targetLetter = 0;
+        {
+            std::shared_lock lock(rwLock_);
+            for (const auto& [letter, eng] : volumes_) {
+                if (eng && eng->GetNotifyHandle() == hTarget) {
+                    targetLetter = letter;
+                    break;
+                }
+            }
+        }
+        if (targetLetter != 0) ReleaseDrive(targetLetter);
+    }
+
+    void ReleaseAllExternalDrives() {
+        std::vector<wchar_t> extLetters;
+        {
+            std::shared_lock lock(rwLock_);
+            for (const auto& [letter, eng] : volumes_) {
+                if (eng && eng->IsExternal()) extLetters.push_back(letter);
+            }
+        }
+        for (wchar_t l : extLetters) ReleaseDrive(l);
+    }
+
+    int QueryTop(const std::wstring& path, uint64_t& outTotal, std::vector<fsbar::engine::ChildEntry>& outEntries, size_t maxItems = 16) {
         if (path.size() < 2 || path[1] != L':' || !std::iswalpha(path[0])) return 2;
         wchar_t letter = static_cast<wchar_t>(std::towupper(path[0]));
 
@@ -718,18 +781,109 @@ public:
         {
             std::shared_lock lock(rwLock_);
             auto it = volumes_.find(letter);
-            if (it == volumes_.end()) return 2;
-            eng = it->second;
+            if (it != volumes_.end()) eng = it->second;
+        }
+
+        // 若为未索引的 NTFS 外接/移动硬盘，按需触发一次性快照扫描（扫完立即关闭句柄）
+        if (!eng) {
+            if (TryStartOnDemandExternalScan(letter)) return 1;
+            return 2;
         }
         if (!eng->IsReady()) return 1;
         return eng->QueryDirectory(path, outTotal, outEntries, maxItems) ? 0 : 2;
     }
 
 private:
+    bool TryStartOnDemandExternalScan(wchar_t letter) {
+        if (stopRequested_.load()) return false;
+        std::wstring root = std::wstring(1, letter) + L":\\";
+        UINT dtype = GetDriveTypeW(root.c_str());
+        if (dtype != DRIVE_FIXED && dtype != DRIVE_REMOVABLE) return false;
+
+        wchar_t fsName[32] = {};
+        if (!GetVolumeInformationW(root.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fsName, 32)) return false;
+        if (_wcsicmp(fsName, L"NTFS") != 0) return false;
+
+        auto eng = std::make_shared<fsbar::engine::NtfsVolumeEngine>(letter);
+        {
+            std::unique_lock lock(rwLock_);
+            if (volumes_.find(letter) != volumes_.end()) return true;
+            volumes_[letter] = eng;
+        }
+
+        std::lock_guard<std::mutex> lk(extThreadMutex_);
+        if (extScanWorker_.joinable()) {
+            if (!extScanBusy_.load()) {
+                extScanWorker_.join();
+            } else {
+                std::unique_lock lock(rwLock_);
+                volumes_.erase(letter);
+                return false;
+            }
+        }
+        extScanBusy_.store(true);
+        extScanWorker_ = std::thread([this, eng, letter]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            bool ok = eng->InitializeAndScan();
+            // 外接盘在 InitializeAndScan 内已立即关闭卷句柄；若失败则移除占位项
+            if (!ok) {
+                std::unique_lock lock(rwLock_);
+                auto it = volumes_.find(letter);
+                if (it != volumes_.end() && it->second == eng) volumes_.erase(it);
+            } else if (!eng->IsExternal() && !stopRequested_.load()) {
+                eng->StartUsnWatcher();
+                RegisterVolumeNotify(letter, eng->GetNotifyHandle());
+            }
+            extScanBusy_.store(false);
+        });
+        return true;
+    }
+
+    void RegisterVolumeNotify(wchar_t letter, HANDLE hVol) {
+        HWND hwnd = notifyHwnd_.load(std::memory_order_acquire);
+        if (!hwnd || !IsWindow(hwnd) || hVol == INVALID_HANDLE_VALUE || hVol == nullptr) return;
+        DEV_BROADCAST_HANDLE dbh{};
+        dbh.dbch_size       = sizeof(dbh);
+        dbh.dbch_devicetype = DBT_DEVTYP_HANDLE;
+        dbh.dbch_handle     = hVol;
+        HDEVNOTIFY hNotify  = RegisterDeviceNotificationW(hwnd, &dbh, DEVICE_NOTIFY_WINDOW_HANDLE);
+        if (hNotify) {
+            std::lock_guard<std::mutex> lk(notifyMutex_);
+            auto it = devNotifies_.find(letter);
+            if (it != devNotifies_.end() && it->second) UnregisterDeviceNotification(it->second);
+            devNotifies_[letter] = hNotify;
+        }
+    }
+
+    void UnregisterVolumeNotify(wchar_t letter) {
+        std::lock_guard<std::mutex> lk(notifyMutex_);
+        auto it = devNotifies_.find(letter);
+        if (it != devNotifies_.end()) {
+            if (it->second) UnregisterDeviceNotification(it->second);
+            devNotifies_.erase(it);
+        }
+    }
+
+    void UnregisterAllNotifies() {
+        std::lock_guard<std::mutex> lk(notifyMutex_);
+        for (auto& [letter, h] : devNotifies_) {
+            if (h) UnregisterDeviceNotification(h);
+        }
+        devNotifies_.clear();
+    }
+
     mutable std::shared_mutex rwLock_;
     std::unordered_map<wchar_t, std::shared_ptr<fsbar::engine::NtfsVolumeEngine>> volumes_;
     std::atomic<bool> stopRequested_{ false };
+    std::atomic<HWND> notifyHwnd_{ nullptr };
     std::thread scanWorker_;
+
+    std::mutex extThreadMutex_;
+    std::thread extScanWorker_;
+    std::atomic<bool> extScanBusy_{ false };
+
+    std::mutex notifyMutex_;
+    std::unordered_map<wchar_t, HDEVNOTIFY> devNotifies_;
 };
 
 // ----------------------------------------------------------------------------
@@ -1182,7 +1336,7 @@ std::wstring WriteDiagnosticReport(const wchar_t* kind, DWORD exceptionCode = 0,
 
     std::wostringstream oss;
     oss << L"============================================================\r\n"
-        << L"FolderSizeBar v2.0 详细错误与运行诊断报告\r\n"
+        << L"FolderSizeBar 诊断报告\r\n"
         << L"============================================================\r\n"
         << L"报告类型:   " << kind << L"\r\n"
         << L"生成时间:   " << GetTimestampReadable() << L"\r\n"
@@ -1319,7 +1473,7 @@ int RunCrashMonitorGuardian(DWORD parentPid) {
 
         std::wostringstream oss;
         oss << L"============================================================\r\n"
-            << L"FolderSizeBar v2.0 进程外守护崩溃诊断报告 (100% 保底捕获)\r\n"
+            << L"FolderSizeBar 崩溃守护报告\r\n"
             << L"============================================================\r\n"
             << L"捕获时间:     " << GetTimestampReadable() << L"\r\n"
             << L"崩溃进程 PID: " << parentPid << L"\r\n"
@@ -1329,7 +1483,7 @@ int RunCrashMonitorGuardian(DWORD parentPid) {
             << L"系统内存占用: " << memStat.dwMemoryLoad << L"%\r\n\r\n";
 
         if (pCrumb) {
-            oss << L"[崩溃前内存快照 (零磁盘开销实时同步)]\r\n"
+            oss << L"[崩溃前状态快照]\r\n"
                 << L"最后活跃时间: " << pCrumb->lastTime << L"\r\n"
                 << L"运行时长:     " << pCrumb->uptimeSec << L" 秒\r\n"
                 << L"当前目录:     " << (pCrumb->currentPath[0] ? pCrumb->currentPath : L"(无)") << L"\r\n"
@@ -1430,11 +1584,11 @@ void RefreshTrayIconForState(AppVisualState st, bool forceUpdate = false) {
     g_app.nid.hIcon = g_app.iconManager.GetTrayIcon(st);
     const wchar_t* stateTip = L"FolderSizeBar v2.0";
     switch (st) {
-        case AppVisualState::Active:   stateTip = L"FolderSizeBar v2.0 - 空间条活跃"; break;
-        case AppVisualState::Scanning: stateTip = L"FolderSizeBar v2.0 - 正在扫描索引"; break;
-        case AppVisualState::Idle:     stateTip = L"FolderSizeBar v2.0 - 空闲待机"; break;
-        case AppVisualState::FileProp: stateTip = L"FolderSizeBar v2.0 - 属性模式"; break;
-        case AppVisualState::Error:    stateTip = L"FolderSizeBar v2.0 - 已生成诊断日志"; break;
+        case AppVisualState::Active:   stateTip = L"FolderSizeBar · 活跃"; break;
+        case AppVisualState::Scanning: stateTip = L"FolderSizeBar · 索引中"; break;
+        case AppVisualState::Idle:     stateTip = L"FolderSizeBar · 待机"; break;
+        case AppVisualState::FileProp: stateTip = L"FolderSizeBar · 属性模式"; break;
+        case AppVisualState::Error:    stateTip = L"FolderSizeBar · 已导出日志"; break;
     }
     wcscpy_s(g_app.nid.szTip, stateTip);
     Shell_NotifyIconW(NIM_MODIFY, &g_app.nid);
@@ -1738,9 +1892,9 @@ void PaintSubdirPopup(HWND hwnd) {
     Gdiplus::SolidBrush trackBr(trackCol);
 
     const auto& pop = g_app.subdirPopup;
-    std::wstring title = L"子目录空间占用图示 · 总计 " + FormatBytes(pop.totalSize);
+    std::wstring title = L"目录占用 · 共 " + FormatBytes(pop.totalSize);
     DrawMixedFontString(g, title, hdrCN, hdrEN, Gdiplus::RectF(16.0f, 12.0f, static_cast<float>(w - 32), 22.0f), textBr);
-    DrawMixedFontString(g, pop.dirPath + L"  (单击打开 · Esc 或点击外部关闭)", rowCN, rowEN,
+    DrawMixedFontString(g, pop.dirPath + L"  ·  单击打开，Esc 关闭", rowCN, rowEN,
                         Gdiplus::RectF(16.0f, 36.0f, static_cast<float>(w - 32), 18.0f), subBr);
 
     Gdiplus::Pen divPen(borderCol, 1.0f);
@@ -1754,7 +1908,7 @@ void PaintSubdirPopup(HWND hwnd) {
     int dirRank = 0, fileRank = 0;
     size_t maxRows = std::min<size_t>(pop.entries.size(), 12);
     if (maxRows == 0) {
-        DrawMixedFontString(g, L"(该目录为空或暂无 NTFS 索引数据)", rowCN, rowEN,
+        DrawMixedFontString(g, L"当前目录为空或无 NTFS 索引", rowCN, rowEN,
                             Gdiplus::RectF(16.0f, curY, static_cast<float>(w - 32), 26.0f), subBr);
     } else {
         for (size_t i = 0; i < maxRows; ++i) {
@@ -1891,7 +2045,7 @@ void ShowSubdirVisualPopup(const std::wstring& dirPath, POINT anchorPt) {
 
     g_app.subdirPopup.hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-        L"FolderSizeBarSubdirPopupClassV2", L"子目录空间占用图示",
+        L"FolderSizeBarSubdirPopupClassV2", L"目录空间占比",
         WS_POPUP, x, y, popW, popH,
         g_app.hwndBar, nullptr, g_app.hInstance, nullptr
     );
@@ -1954,15 +2108,15 @@ void HandleSegmentRightClick(HWND hwnd, const BarSegment& seg, POINT screenPt) {
 
     HMENU menu = CreatePopupMenu();
     if (seg.isDirectory) {
-        AppendMenuW(menu, MF_STRING, kSegMenuVisualChart, L"图示查看此目录空间占用...");
+        AppendMenuW(menu, MF_STRING, kSegMenuVisualChart, L"查看目录占比...");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
     AppendMenuW(menu, MF_STRING, kSegMenuOpen,        seg.isDirectory ? L"打开文件夹" : L"打开文件");
-    AppendMenuW(menu, MF_STRING, kSegMenuLocate,      L"在资源管理器中定位");
-    AppendMenuW(menu, MF_STRING, kSegMenuCopyPath,    L"复制完整路径");
+    AppendMenuW(menu, MF_STRING, kSegMenuLocate,      L"定位所在位置");
+    AppendMenuW(menu, MF_STRING, kSegMenuCopyPath,    L"复制路径");
     AppendMenuW(menu, MF_STRING, kSegMenuProps,       L"属性");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kSegMenuNativeShell, L"系统完整右键菜单...");
+    AppendMenuW(menu, MF_STRING, kSegMenuNativeShell, L"系统右键菜单...");
 
     SetForegroundWindow(hwnd);
     UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, screenPt.x, screenPt.y, 0, hwnd, nullptr);
@@ -2383,10 +2537,10 @@ void PaintBar(HWND hwnd) {
     // 模式 B：目录彩色分段空间条模式
     std::wstring leftLabel;
     if (data.queryState == 1) {
-        leftLabel = L"正在极速扫描 NTFS 索引...";
+        leftLabel = L"正在建立 NTFS 索引...";
         g_app.leftFullTooltip = leftLabel;
     } else if (data.queryState == 0) {
-        leftLabel = L"当前目录总计: " + FormatBytes(data.dirTotalSize);
+        leftLabel = L"目录总计: " + FormatBytes(data.dirTotalSize);
         g_app.leftFullTooltip = data.currentPath + L"\n总占用: " + FormatBytes(data.dirTotalSize);
         if (g_app.hoveredIdx >= 0 && g_app.hoveredIdx < static_cast<int>(data.entries.size())) {
             const auto& he = data.entries[static_cast<size_t>(g_app.hoveredIdx)];
@@ -2619,91 +2773,133 @@ void LayoutSettingsWindow(HWND hwnd) {
 
     const int pad = 14;
     const int footerH = 48;
-    const int availH = ch - footerH - pad * 2;
+    const int availH = std::max(518, ch - footerH - pad * 2);
     const int colW = (cw - pad * 3) / 2;
     const int lx = pad;
     const int rx = pad * 2 + colW;
 
+    // 批量原子定位所有子控件，彻底消除拖拽缩放时的重绘撕裂与错位
+    HDWP hdwp = BeginDeferWindowPos(72);
     auto mv = [&](int id, int x, int y, int w, int h) {
         HWND c = GetDlgItem(hwnd, id);
-        if (c) MoveWindow(c, x, y, std::max(20, w), std::max(18, h), TRUE);
+        if (!c) return;
+        int cwSafe = std::max(24, w);
+        int chSafe = std::max(18, h);
+        if (hdwp) {
+            hdwp = DeferWindowPos(hdwp, c, nullptr, x, y, cwSafe, chSafe,
+                                  SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            SetWindowPos(c, nullptr, x, y, cwSafe, chSafe, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     };
 
-    int hApp  = std::max(226, availH * 43 / 100);
-    int hFont = std::max(148, availH * 28 / 100);
-    int hDock = std::max(118, availH - hApp - hFont - pad * 2);
+    // 左栏三组精确分配高度，严格保证总高度 == availH，永不越界遮挡底部按钮
+    constexpr int kMinApp  = 228;
+    constexpr int kMinFont = 146;
+    constexpr int kMinDock = 116;
+    int extraH = std::max(0, availH - (kMinApp + kMinFont + kMinDock + pad * 2));
+    int hApp   = kMinApp  + extraH * 42 / 100;
+    int hFont  = kMinFont + extraH * 30 / 100;
+    int hDock  = availH - hApp - hFont - pad * 2;
 
     int yApp  = pad;
     int yFont = yApp + hApp + pad;
     int yDock = yFont + hFont + pad;
 
+    int ix = lx + 14;
+    int iw = std::max(240, colW - 28);
+    int halfGap = 12;
+    int halfW = (iw - halfGap) / 2;
+    int col2X = ix + halfW + halfGap;
+    int col2W = iw - halfW - halfGap;
+
+    // 组 1: 外观与配色
     mv(IDC_GRP_APPEARANCE, lx, yApp, colW, hApp);
-    int ix = lx + 14, iw = colW - 28;
-    int halfW = (iw - 10) / 2;
+    int r1 = yApp + 24;
+    mv(IDC_LBL_STYLE,       ix, r1 + 3, 44, 20);
+    mv(IDC_COMBO_BAR_STYLE, ix + 46, r1, halfW - 46, 130);
+    mv(IDC_LBL_THEME,       col2X, r1 + 3, 44, 20);
+    mv(IDC_COMBO_THEME,     col2X + 46, r1, col2W - 46, 150);
 
-    mv(IDC_LBL_STYLE,       ix, yApp + 26, 62, 20);
-    mv(IDC_COMBO_BAR_STYLE, ix + 64, yApp + 22, halfW - 64, 120);
-    mv(IDC_LBL_THEME,       ix + halfW + 10, yApp + 26, 36, 20);
-    mv(IDC_COMBO_THEME,     ix + halfW + 48, yApp + 22, iw - halfW - 48, 140);
+    int r2 = yApp + 54;
+    int btnPairW = 126;
+    mv(IDC_LBL_BG,             ix, r2 + 3, 44, 20);
+    mv(IDC_COMBO_BG_MODE,      ix + 46, r2, std::max(64, iw - 46 - btnPairW - 6), 130);
+    mv(IDC_BTN_PICK_BG_COLOR,  ix + iw - btnPairW, r2 - 1, 60, 24);
+    mv(IDC_BTN_PICK_TXT_COLOR, ix + iw - 60,       r2 - 1, 60, 24);
 
-    mv(IDC_LBL_BG,             ix, yApp + 56, 62, 20);
-    mv(IDC_COMBO_BG_MODE,      ix + 64, yApp + 52, iw - 64 - 134, 120);
-    mv(IDC_BTN_PICK_BG_COLOR,  ix + iw - 128, yApp + 51, 62, 25);
-    mv(IDC_BTN_PICK_TXT_COLOR, ix + iw - 62,  yApp + 51, 62, 25);
+    int r3 = yApp + 84;
+    int monoBtnW = (iw - 72 - 6) / 2;
+    mv(IDC_LBL_MONO,           ix, r3 + 3, 68, 20);
+    mv(IDC_BTN_PICK_DIR_MONO,  ix + 72, r3 - 1, monoBtnW, 24);
+    mv(IDC_BTN_PICK_FILE_MONO, ix + 72 + monoBtnW + 6, r3 - 1, iw - 72 - monoBtnW - 6, 24);
 
-    mv(IDC_LBL_MONO,           ix, yApp + 86, 94, 20);
-    mv(IDC_BTN_PICK_DIR_MONO,  ix + 98, yApp + 82, (iw - 104) / 2, 25);
-    mv(IDC_BTN_PICK_FILE_MONO, ix + 98 + (iw - 104) / 2 + 6, yApp + 82, iw - 104 - (iw - 104) / 2, 25);
+    int r4 = yApp + 114;
+    int numW = std::min(56, std::max(44, halfW - 88));
+    mv(IDC_LBL_HEIGHT,   ix, r4 + 3, halfW - numW - 4, 20);
+    mv(IDC_EDIT_HEIGHT,  ix + halfW - numW, r4, numW, 23);
+    mv(IDC_LBL_OPACITY,  col2X, r4 + 3, col2W - numW - 4, 20);
+    mv(IDC_EDIT_OPACITY, col2X + col2W - numW, r4, numW, 23);
 
-    mv(IDC_LBL_HEIGHT,  ix, yApp + 116, 78, 20);
-    mv(IDC_EDIT_HEIGHT, ix + 80, yApp + 112, 48, 23);
-    mv(IDC_LBL_OPACITY, ix + halfW + 10, yApp + 116, 92, 20);
-    mv(IDC_EDIT_OPACITY, ix + halfW + 104, yApp + 112, 48, 23);
+    int r5 = yApp + 144;
+    mv(IDC_LBL_RADIUS,   ix, r5 + 3, halfW - numW - 4, 20);
+    mv(IDC_EDIT_RADIUS,  ix + halfW - numW, r5, numW, 23);
+    mv(IDC_LBL_GAP,      col2X, r5 + 3, col2W - numW - 4, 20);
+    mv(IDC_EDIT_SEG_GAP, col2X + col2W - numW, r5, numW, 23);
 
-    mv(IDC_LBL_RADIUS,   ix, yApp + 146, 78, 20);
-    mv(IDC_EDIT_RADIUS,  ix + 80, yApp + 142, 48, 23);
-    mv(IDC_LBL_GAP,      ix + halfW + 10, yApp + 146, 92, 20);
-    mv(IDC_EDIT_SEG_GAP, ix + halfW + 104, yApp + 142, 48, 23);
+    int r6 = yApp + 172;
+    mv(IDC_CHK_SHOW_BORDER, ix, r6, iw, 20);
 
-    mv(IDC_CHK_SHOW_BORDER, ix, yApp + 172, iw, 20);
+    int r7 = yApp + 196;
+    mv(IDC_LBL_IDLE,        ix, r7 + 3, 66, 20);
+    mv(IDC_EDIT_IDLE_TITLE, ix + 70, r7, iw - 70, 23);
 
-    mv(IDC_LBL_IDLE,        ix, yApp + 198, 74, 20);
-    mv(IDC_EDIT_IDLE_TITLE, ix + 78, yApp + 194, iw - 78, 23);
-
+    // 组 2: 字体与标签
     mv(IDC_GRP_FONT, lx, yFont, colW, hFont);
-    mv(IDC_LBL_FONT_CN,      ix, yFont + 26, 62, 20);
-    mv(IDC_COMBO_FONT_CN,    ix + 64, yFont + 22, iw - 64 - 66, 140);
-    mv(IDC_BTN_PICK_FONT_CN, ix + iw - 60, yFont + 21, 60, 25);
+    int f1 = yFont + 24;
+    mv(IDC_LBL_FONT_CN,      ix, f1 + 3, 66, 20);
+    mv(IDC_COMBO_FONT_CN,    ix + 70, f1, iw - 70 - 66, 150);
+    mv(IDC_BTN_PICK_FONT_CN, ix + iw - 60, f1 - 1, 60, 24);
 
-    mv(IDC_LBL_FONT_EN,      ix, yFont + 56, 62, 20);
-    mv(IDC_COMBO_FONT_EN,    ix + 64, yFont + 52, iw - 64 - 66, 140);
-    mv(IDC_BTN_PICK_FONT_EN, ix + iw - 60, yFont + 51, 60, 25);
+    int f2 = yFont + 54;
+    mv(IDC_LBL_FONT_EN,      ix, f2 + 3, 66, 20);
+    mv(IDC_COMBO_FONT_EN,    ix + 70, f2, iw - 70 - 66, 150);
+    mv(IDC_BTN_PICK_FONT_EN, ix + iw - 60, f2 - 1, 60, 24);
 
-    mv(IDC_LBL_FONT_SIZE,  ix, yFont + 86, 72, 20);
-    mv(IDC_EDIT_FONT_SIZE, ix + 74, yFont + 82, 48, 23);
+    int f3 = yFont + 84;
+    mv(IDC_LBL_FONT_SIZE,  ix, f3 + 3, 66, 20);
+    mv(IDC_EDIT_FONT_SIZE, ix + 70, f3, 56, 23);
 
-    mv(IDC_LBL_LABEL_W,      ix, yFont + 116, 62, 20);
-    mv(IDC_COMBO_LABEL_MODE, ix + 64, yFont + 112, iw - 64 - 84, 90);
-    mv(IDC_EDIT_LABEL_WIDTH, ix + iw - 78, yFont + 112, 52, 23);
-    mv(IDC_LBL_LABEL_PX,     ix + iw - 22, yFont + 116, 22, 20);
+    int f4 = yFont + 114;
+    mv(IDC_LBL_LABEL_W,      ix, f4 + 3, 66, 20);
+    mv(IDC_COMBO_LABEL_MODE, ix + 70, f4, std::max(72, iw - 70 - 82), 100);
+    mv(IDC_EDIT_LABEL_WIDTH, ix + iw - 76, f4, 52, 23);
+    mv(IDC_LBL_LABEL_PX,     ix + iw - 20, f4 + 3, 20, 20);
 
+    // 组 3: 交互与系统
     mv(IDC_GRP_DOCK_SYS,      lx, yDock, colW, hDock);
-    mv(IDC_LBL_DOCK,          ix, yDock + 26, 64, 20);
-    mv(IDC_COMBO_BOTTOM_DOCK, ix + 68, yDock + 22, iw - 68, 90);
+    int d1 = yDock + 24;
+    mv(IDC_LBL_DOCK,          ix, d1 + 3, 66, 20);
+    mv(IDC_COMBO_BOTTOM_DOCK, ix + 70, d1, iw - 70, 100);
 
-    mv(IDC_LBL_RCLICK,        ix, yDock + 56, 64, 20);
-    mv(IDC_COMBO_RCLICK_MODE, ix + 68, yDock + 52, iw - 68, 100);
+    int d2 = yDock + 54;
+    mv(IDC_LBL_RCLICK,        ix, d2 + 3, 66, 20);
+    mv(IDC_COMBO_RCLICK_MODE, ix + 70, d2, iw - 70, 110);
 
-    mv(IDC_LBL_SET_THEME,   ix, yDock + 86, 64, 20);
-    mv(IDC_COMBO_SET_THEME, ix + 68, yDock + 82, halfW - 68, 90);
-    mv(IDC_CHK_AUTO_START,  ix + halfW + 10, yDock + 84, iw - halfW - 10, 22);
+    int d3 = yDock + 84;
+    int themeComboW = std::max(84, halfW - 70 + 18);
+    mv(IDC_LBL_SET_THEME,   ix, d3 + 3, 66, 20);
+    mv(IDC_COMBO_SET_THEME, ix + 70, d3, themeComboW, 100);
+    int autoX = ix + 70 + themeComboW + 12;
+    mv(IDC_CHK_AUTO_START,  autoX, d3 + 2, std::max(76, ix + iw - autoX), 22);
 
-    // 右栏
-    int hIcons = 216;
+    // 右栏：属性栏（自适应伸缩）+ 图标（固定 214px），底部与左栏精确齐平
+    int hIcons = 214;
     int hProps = std::max(184, availH - hIcons - pad);
     int yProps = pad;
     int yIcons = yProps + hProps + pad;
-    int rix = rx + 14, riw = colW - 28;
+    int rix = rx + 14;
+    int riw = std::max(240, colW - 28);
 
     mv(IDC_GRP_PROPS,       rx, yProps, colW, hProps);
     mv(IDC_CHK_FILE_INFO,   rix, yProps + 24, riw, 22);
@@ -2711,21 +2907,28 @@ void LayoutSettingsWindow(HWND hwnd) {
     mv(IDC_LBL_PROP_HINT,   rix, yProps + 74, riw, 18);
     int listH = std::max(84, hProps - 108);
     mv(IDC_LIST_PROP_ORDER, rix, yProps + 94, riw, listH);
-    HWND hList = GetDlgItem(hwnd, IDC_LIST_PROP_ORDER);
-    if (hList) ListView_SetColumnWidth(hList, 0, std::max(120, riw - 24));
 
     mv(IDC_GRP_ICONS, rx, yIcons, colW, hIcons);
     for (int i = 0; i < 6; ++i) {
         int ry = yIcons + 26 + i * 30;
         mv(IDC_LBL_ICON_0 + i,     rix, ry + 3, 64, 20);
-        mv(IDC_EDIT_ICON_APP + i,  rix + 66, ry, riw - 66 - 58, 23);
-        mv(IDC_BTN_BROWSE_APP + i, rix + riw - 54, ry - 1, 54, 25);
+        mv(IDC_EDIT_ICON_APP + i,  rix + 66, ry, std::max(80, riw - 66 - 60), 23);
+        mv(IDC_BTN_BROWSE_APP + i, rix + riw - 54, ry - 1, 54, 24);
     }
 
+    // 底部操作栏
     int fy = ch - footerH + 6;
-    mv(IDC_BTN_SAVE,      pad,            fy, 136, 34);
-    mv(IDC_BTN_RESET,     pad + 148,      fy, 116, 34);
-    mv(IDC_BTN_OPEN_LOGS, cw - pad - 234, fy, 234, 34);
+    mv(IDC_BTN_SAVE,      pad,            fy, 124, 34);
+    mv(IDC_BTN_RESET,     pad + 136,      fy, 104, 34);
+    mv(IDC_BTN_OPEN_LOGS, cw - pad - 148, fy, 148, 34);
+
+    if (hdwp) EndDeferWindowPos(hdwp);
+
+    HWND hList = GetDlgItem(hwnd, IDC_LIST_PROP_ORDER);
+    if (hList) ListView_SetColumnWidth(hList, 0, std::max(120, riw - 24));
+
+    // 强制全窗口含 GroupBox 背景与子控件同步重绘，避免缩放残影
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 void PopulateSettingsControls(HWND hwnd, const UserSettings& cur) {
@@ -2791,53 +2994,53 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 return c;
             };
 
-            addCtrl(L"BUTTON", L"空间条外观与单色渐变区分", BS_GROUPBOX, IDC_GRP_APPEARANCE);
-            addCtrl(L"BUTTON", L"中英文字体与文字栏宽度",   BS_GROUPBOX, IDC_GRP_FONT);
-            addCtrl(L"BUTTON", L"吸附、右键交互与系统选项", BS_GROUPBOX, IDC_GRP_DOCK_SYS);
-            addCtrl(L"BUTTON", L"单击选中属性模式（勾选并上下拖拽排序）", BS_GROUPBOX, IDC_GRP_PROPS);
-            addCtrl(L"BUTTON", L"自定义程序图标与托盘状态图标 (.ico/.png/.bmp)", BS_GROUPBOX, IDC_GRP_ICONS);
+            addCtrl(L"BUTTON", L"外观与配色", BS_GROUPBOX, IDC_GRP_APPEARANCE);
+            addCtrl(L"BUTTON", L"字体与标签",   BS_GROUPBOX, IDC_GRP_FONT);
+            addCtrl(L"BUTTON", L"交互与系统", BS_GROUPBOX, IDC_GRP_DOCK_SYS);
+            addCtrl(L"BUTTON", L"选中属性栏", BS_GROUPBOX, IDC_GRP_PROPS);
+            addCtrl(L"BUTTON", L"程序与状态图标", BS_GROUPBOX, IDC_GRP_ICONS);
 
-            addCtrl(L"STATIC", L"绘制样式:", 0, IDC_LBL_STYLE);
+            addCtrl(L"STATIC", L"样式:", 0, IDC_LBL_STYLE);
             HWND cbStyle = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_BAR_STYLE);
-            SendMessageW(cbStyle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"扁平现代"));
-            SendMessageW(cbStyle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"立体渐变"));
-            SendMessageW(cbStyle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"胶囊分段"));
-            SendMessageW(cbStyle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"极简线框"));
+            SendMessageW(cbStyle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"扁平"));
+            SendMessageW(cbStyle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"渐变"));
+            SendMessageW(cbStyle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"胶囊"));
+            SendMessageW(cbStyle, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"线框"));
 
             addCtrl(L"STATIC", L"配色:", 0, IDC_LBL_THEME);
             HWND cbTheme = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_THEME);
             SendMessageW(cbTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"默认多彩"));
-            SendMessageW(cbTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"柔和莫兰迪"));
+            SendMessageW(cbTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"莫兰迪"));
             SendMessageW(cbTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"商务蓝橙"));
             SendMessageW(cbTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"科技霓虹"));
-            SendMessageW(cbTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"目录/文件单色渐变"));
+            SendMessageW(cbTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"单色渐变"));
 
-            addCtrl(L"STATIC", L"背景色彩:", 0, IDC_LBL_BG);
+            addCtrl(L"STATIC", L"背景:", 0, IDC_LBL_BG);
             HWND cbBg = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_BG_MODE);
-            SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"跟随系统深浅"));
-            SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"浅色背景"));
-            SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"深色背景"));
-            SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自定义颜色"));
+            SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"跟随系统"));
+            SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"浅色"));
+            SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"深色"));
+            SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自定义"));
             addCtrl(L"BUTTON", L"背景色", 0, IDC_BTN_PICK_BG_COLOR);
             addCtrl(L"BUTTON", L"文字色", 0, IDC_BTN_PICK_TXT_COLOR);
 
-            addCtrl(L"STATIC", L"单色渐变主色:", 0, IDC_LBL_MONO);
-            addCtrl(L"BUTTON", L"文件夹主色...", 0, IDC_BTN_PICK_DIR_MONO);
-            addCtrl(L"BUTTON", L"文件主色...",   0, IDC_BTN_PICK_FILE_MONO);
+            addCtrl(L"STATIC", L"单色基色:", 0, IDC_LBL_MONO);
+            addCtrl(L"BUTTON", L"文件夹色...", 0, IDC_BTN_PICK_DIR_MONO);
+            addCtrl(L"BUTTON", L"文件色...",   0, IDC_BTN_PICK_FILE_MONO);
 
             addCtrl(L"STATIC", L"高度(28-64):", 0, IDC_LBL_HEIGHT);
             addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, IDC_EDIT_HEIGHT);
-            addCtrl(L"STATIC", L"透明(140-255):", 0, IDC_LBL_OPACITY);
+            addCtrl(L"STATIC", L"透明度(140-255):", 0, IDC_LBL_OPACITY);
             addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, IDC_EDIT_OPACITY);
 
             addCtrl(L"STATIC", L"圆角(0-12):", 0, IDC_LBL_RADIUS);
             addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, IDC_EDIT_RADIUS);
-            addCtrl(L"STATIC", L"色块间距(0-8):", 0, IDC_LBL_GAP);
+            addCtrl(L"STATIC", L"间距(0-8):", 0, IDC_LBL_GAP);
             addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, IDC_EDIT_SEG_GAP);
 
-            addCtrl(L"BUTTON", L"显示空间条外边框", BS_AUTOCHECKBOX, IDC_CHK_SHOW_BORDER);
+            addCtrl(L"BUTTON", L"显示外边框", BS_AUTOCHECKBOX, IDC_CHK_SHOW_BORDER);
 
-            addCtrl(L"STATIC", L"无目录标题:", 0, IDC_LBL_IDLE);
+            addCtrl(L"STATIC", L"空闲标题:", 0, IDC_LBL_IDLE);
             addCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, IDC_EDIT_IDLE_TITLE);
 
             addCtrl(L"STATIC", L"中文字体:", 0, IDC_LBL_FONT_CN);
@@ -2855,35 +3058,35 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             addCtrl(L"STATIC", L"字号(7-18):", 0, IDC_LBL_FONT_SIZE);
             addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, IDC_EDIT_FONT_SIZE);
 
-            addCtrl(L"STATIC", L"文字栏宽:", 0, IDC_LBL_LABEL_W);
+            addCtrl(L"STATIC", L"标签宽度:", 0, IDC_LBL_LABEL_W);
             HWND cbLbl = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_LABEL_MODE);
-            SendMessageW(cbLbl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"随字体自动伸缩"));
+            SendMessageW(cbLbl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自适应"));
             SendMessageW(cbLbl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"固定宽度"));
             addCtrl(L"EDIT", L"", WS_BORDER | ES_NUMBER, IDC_EDIT_LABEL_WIDTH);
             addCtrl(L"STATIC", L"px", 0, IDC_LBL_LABEL_PX);
 
-            addCtrl(L"STATIC", L"底部吸附:", 0, IDC_LBL_DOCK);
+            addCtrl(L"STATIC", L"底部停靠:", 0, IDC_LBL_DOCK);
             HWND cbDock = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_BOTTOM_DOCK);
-            SendMessageW(cbDock, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"窗口底部内嵌重叠"));
-            SendMessageW(cbDock, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"窗口底部外侧贴靠"));
+            SendMessageW(cbDock, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"底部内嵌"));
+            SendMessageW(cbDock, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"底部外贴"));
 
-            addCtrl(L"STATIC", L"右键空间条:", 0, IDC_LBL_RCLICK);
+            addCtrl(L"STATIC", L"右键操作:", 0, IDC_LBL_RCLICK);
             HWND cbRc = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_RCLICK_MODE);
-            SendMessageW(cbRc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"快捷菜单 (含子目录图示+系统菜单)"));
-            SendMessageW(cbRc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"直接弹出系统原生右键菜单"));
-            SendMessageW(cbRc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"文件夹直接弹出空间占用图示"));
+            SendMessageW(cbRc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"快捷菜单"));
+            SendMessageW(cbRc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"系统右键菜单"));
+            SendMessageW(cbRc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"目录占比视图"));
 
-            addCtrl(L"STATIC", L"设置外观:", 0, IDC_LBL_SET_THEME);
+            addCtrl(L"STATIC", L"界面主题:", 0, IDC_LBL_SET_THEME);
             HWND cbSetTheme = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_SET_THEME);
             SendMessageW(cbSetTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"跟随系统"));
-            SendMessageW(cbSetTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"浅色简约"));
-            SendMessageW(cbSetTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"深色护眼"));
+            SendMessageW(cbSetTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"浅色"));
+            SendMessageW(cbSetTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"深色"));
 
-            addCtrl(L"BUTTON", L"开机自动启动", BS_AUTOCHECKBOX, IDC_CHK_AUTO_START);
+            addCtrl(L"BUTTON", L"开机自启", BS_AUTOCHECKBOX, IDC_CHK_AUTO_START);
 
-            addCtrl(L"BUTTON", L"单击选中【具体文件】切换属性模式", BS_AUTOCHECKBOX, IDC_CHK_FILE_INFO);
-            addCtrl(L"BUTTON", L"单击选中【文件夹】切换属性模式",   BS_AUTOCHECKBOX, IDC_CHK_FOLDER_INFO);
-            addCtrl(L"STATIC", L"按住鼠标左键上下拖拽条目调整显示顺序（窗口边缘可自由缩放）:", 0, IDC_LBL_PROP_HINT);
+            addCtrl(L"BUTTON", L"选中文件时显示属性", BS_AUTOCHECKBOX, IDC_CHK_FILE_INFO);
+            addCtrl(L"BUTTON", L"选中文件夹时显示属性",   BS_AUTOCHECKBOX, IDC_CHK_FOLDER_INFO);
+            addCtrl(L"STATIC", L"勾选显示项，拖拽条目调整顺序:", 0, IDC_LBL_PROP_HINT);
 
             HWND hList = CreateWindowExW(
                 WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
@@ -2900,7 +3103,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             ListView_InsertColumn(hList, 0, &col);
 
             const wchar_t* iconLabels[6] = {
-                L"设置程序:", L"托盘活跃:", L"托盘扫描:", L"托盘空闲:", L"托盘属性:", L"托盘异常:"
+                L"窗口图标:", L"活跃状态:", L"索引状态:", L"待机状态:", L"属性模式:", L"异常状态:"
             };
             for (int i = 0; i < 6; ++i) {
                 addCtrl(L"STATIC", iconLabels[i], 0, IDC_LBL_ICON_0 + i);
@@ -2908,9 +3111,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 addCtrl(L"BUTTON", L"浏览...", 0, IDC_BTN_BROWSE_APP + i);
             }
 
-            addCtrl(L"BUTTON", L"保存并立即生效", BS_DEFPUSHBUTTON, IDC_BTN_SAVE);
-            addCtrl(L"BUTTON", L"恢复默认设置",   0, IDC_BTN_RESET);
-            addCtrl(L"BUTTON", L"生成诊断报告并打开日志目录", 0, IDC_BTN_OPEN_LOGS);
+            addCtrl(L"BUTTON", L"保存并应用", BS_DEFPUSHBUTTON, IDC_BTN_SAVE);
+            addCtrl(L"BUTTON", L"恢复默认",   0, IDC_BTN_RESET);
+            addCtrl(L"BUTTON", L"导出诊断日志", 0, IDC_BTN_OPEN_LOGS);
 
             PopulateSettingsControls(hwnd, cur);
             ApplySettingsWindowTheme(hwnd, cur.settingsTheme);
@@ -2920,13 +3123,17 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = 680;
-            mmi->ptMinTrackSize.y = 540;
+            mmi->ptMinTrackSize.x = 780;
+            mmi->ptMinTrackSize.y = 650;
             return 0;
         }
 
         case WM_SIZE:
-            LayoutSettingsWindow(hwnd);
+            if (wParam != SIZE_MINIMIZED) LayoutSettingsWindow(hwnd);
+            return 0;
+
+        case WM_EXITSIZEMOVE:
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
             return 0;
 
         case WM_ERASEBKGND:
@@ -3106,7 +3313,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 PushDiagEvent(L"用户保存并应用了 v2.0 个性化设置");
                 if (g_app.wakeBgEvent) SetEvent(g_app.wakeBgEvent);
 
-                MessageBoxW(hwnd, L"设置已保存并立即生效！", L"FolderSizeBar v2.0", MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(hwnd, L"设置已保存并生效。", L"FolderSizeBar v2.0", MB_OK | MB_ICONINFORMATION);
                 DestroyWindow(hwnd);
             } else if (id == IDC_BTN_RESET) {
                 UserSettings def{};
@@ -3162,18 +3369,18 @@ void OpenSettingsWindow() {
         clsRegistered = true;
     }
 
-    int winW = 840, winH = 610;
+    int winW = 860, winH = 690;
     {
         std::shared_lock lock(g_app.settingsMutex);
-        winW = g_app.settings.settingsWinW;
-        winH = g_app.settings.settingsWinH;
+        winW = std::max(780, g_app.settings.settingsWinW);
+        winH = std::max(650, g_app.settings.settingsWinH);
     }
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
     g_app.hwndSettings = CreateWindowExW(
         WS_EX_TOPMOST,
         L"FolderSizeBarSettingsClassV20",
-        L"FolderSizeBar v2.0 个性化设置 (边缘可自由拉伸缩放)",
+        L"FolderSizeBar 设置",
         WS_OVERLAPPEDWINDOW,
         std::max(20, (sw - winW) / 2), std::max(20, (sh - winH) / 2), winW, winH,
         nullptr, nullptr, g_app.hInstance, nullptr
@@ -3190,6 +3397,39 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_ERASEBKGND:
             return 1;
+
+        case WM_DEVICECHANGE: {
+            if (wParam == DBT_DEVICEQUERYREMOVE || wParam == DBT_DEVICEREMOVEPENDING ||
+                wParam == DBT_DEVICEREMOVECOMPLETE || wParam == DBT_DEVICEARRIVAL) {
+                auto* hdr = reinterpret_cast<DEV_BROADCAST_HDR*>(lParam);
+                bool touchedDrive = false;
+                if (hdr && hdr->dbch_devicetype == DBT_DEVTYP_HANDLE) {
+                    auto* pHandle = reinterpret_cast<DEV_BROADCAST_HANDLE*>(hdr);
+                    g_app.volumes.ReleaseDriveByHandle(pHandle->dbch_handle);
+                    touchedDrive = true;
+                } else if (hdr && hdr->dbch_devicetype == DBT_DEVTYP_VOLUME) {
+                    auto* pVol = reinterpret_cast<DEV_BROADCAST_VOLUME*>(hdr);
+                    DWORD mask = pVol->dbcv_unitmask;
+                    for (int i = 0; i < 26; ++i) {
+                        if (mask & (1U << i)) {
+                            g_app.volumes.ReleaseDrive(static_cast<wchar_t>(L'A' + i));
+                            touchedDrive = true;
+                        }
+                    }
+                }
+                if (wParam == DBT_DEVICEQUERYREMOVE) {
+                    // 安全弹出前保底中止一切外接卷扫描并释放句柄，允许系统立即弹出
+                    g_app.volumes.ReleaseAllExternalDrives();
+                    RecordEvent(L"响应安全弹出，已释放外接卷句柄");
+                }
+                if (touchedDrive || wParam == DBT_DEVICEQUERYREMOVE) {
+                    if (g_app.wakeBgEvent) SetEvent(g_app.wakeBgEvent);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return TRUE;
+            }
+            break;
+        }
 
         case WM_SETTINGCHANGE:
             g_app.cachedSysDark.store(QuerySystemDarkModeRegistry());
@@ -3246,7 +3486,7 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             << seg.name << L"\n大小: " << FormatBytes(seg.size)
                             << L" (" << std::fixed << std::setprecision(1) << (seg.ratio * 100.0f) << L"%)";
                         if (!seg.isOthers) {
-                            oss << (seg.isDirectory ? L"\n左键打开 | 右键菜单或图示查看子目录占用" : L"\n右键弹出菜单");
+                            oss << (seg.isDirectory ? L"\n左键打开 · 右键更多操作" : L"\n右键更多操作");
                         }
                         tip = oss.str();
                         break;
@@ -3304,11 +3544,11 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 GetCursorPos(&pt);
                 HMENU menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING | (g_app.barEnabled.load() ? MF_CHECKED : 0),
-                            kMenuToggleBar, L"启用资源管理器空间图形条");
-                AppendMenuW(menu, MF_STRING, kMenuSettings, L"个性化设置...");
-                AppendMenuW(menu, MF_STRING, kMenuExportDiag, L"生成诊断报告并打开日志目录");
+                            kMenuToggleBar, L"启用空间条");
+                AppendMenuW(menu, MF_STRING, kMenuSettings, L"设置...");
+                AppendMenuW(menu, MF_STRING, kMenuExportDiag, L"导出诊断日志");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, kMenuExit, L"退出 FolderSizeBar");
+                AppendMenuW(menu, MF_STRING, kMenuExit, L"退出");
                 SetForegroundWindow(hwnd);
                 TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
                 DestroyMenu(menu);
@@ -3437,13 +3677,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_app.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_app.nid.uCallbackMessage = WM_TRAYICON;
     g_app.nid.hIcon = g_app.iconManager.GetTrayIcon(AppVisualState::Idle);
-    wcscpy_s(g_app.nid.szTip, L"FolderSizeBar v2.0 - 双击打开设置");
+    wcscpy_s(g_app.nid.szTip, L"FolderSizeBar · 双击打开设置");
     Shell_NotifyIconW(NIM_ADD, &g_app.nid);
 
     g_app.wakeBgEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_app.running.store(true);
     g_app.lastUiHeartbeatMs.store(GetTickCount64());
 
+    g_app.volumes.SetNotifyTargetHwnd(g_app.hwndBar);
     g_app.volumes.StartAll();
     g_app.dataThread     = std::thread(BackgroundDataLoop);
     g_app.watchdogThread = std::thread(WatchdogLoop);

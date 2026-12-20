@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cwctype>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -181,54 +182,153 @@ inline std::wstring Utf8ToWideFast(const char* data, size_t len) {
     return out;
 }
 
+
+// 判断卷是否为可移动介质或外接总线（USB/移动硬盘/SD/虚拟盘等），避免常驻句柄阻碍安全弹出
+inline bool IsExternalOrRemovableVolume(wchar_t driveLetter) {
+    wchar_t root[4] = { static_cast<wchar_t>(std::towupper(driveLetter)), L':', L'\\', L'\0' };
+    UINT dtype = GetDriveTypeW(root);
+    if (dtype != DRIVE_FIXED) return true;
+
+    wchar_t volPath[8] = { L'\\', L'\\', L'.', L'\\', root[0], L':', L'\0' };
+    HANDLE hDev = CreateFileW(
+        volPath, 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, 0, nullptr
+    );
+    if (hDev == INVALID_HANDLE_VALUE) return false;
+
+    STORAGE_PROPERTY_QUERY query{};
+    query.PropertyId = StorageDeviceProperty;
+    query.QueryType  = PropertyStandardQuery;
+
+    uint8_t buf[512]{};
+    DWORD bytesReturned = 0;
+    bool isExternal = false;
+    if (DeviceIoControl(hDev, IOCTL_STORAGE_QUERY_PROPERTY,
+                        &query, sizeof(query), buf, sizeof(buf), &bytesReturned, nullptr) &&
+        bytesReturned >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+        const auto* desc = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buf);
+        if (desc->RemovableMedia) {
+            isExternal = true;
+        } else {
+            switch (desc->BusType) {
+                case BusTypeUsb:
+                case BusType1394:
+                case BusTypeSd:
+                case BusTypeMmc:
+                case BusTypeVirtual:
+                case BusTypeFileBackedVirtual:
+                    isExternal = true;
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    CloseHandle(hDev);
+    return isExternal;
+}
+
 class NtfsVolumeEngine {
 public:
     explicit NtfsVolumeEngine(wchar_t driveLetter)
         : driveLetter_(static_cast<wchar_t>(std::towupper(driveLetter))) {}
 
     ~NtfsVolumeEngine() {
-        StopUsnWatcher();
-        if (stopEvent_ != nullptr) CloseHandle(stopEvent_);
-        if (usnHandle_ != INVALID_HANDLE_VALUE) CloseHandle(usnHandle_);
-        if (volumeHandle_ != INVALID_HANDLE_VALUE) CloseHandle(volumeHandle_);
+        AbortAndReleaseHandles();
+        if (stopEvent_ != nullptr) {
+            CloseHandle(stopEvent_);
+            stopEvent_ = nullptr;
+        }
     }
 
     NtfsVolumeEngine(const NtfsVolumeEngine&) = delete;
     NtfsVolumeEngine& operator=(const NtfsVolumeEngine&) = delete;
 
     bool IsReady() const { return ready_.load(std::memory_order_acquire); }
+    bool IsExternal() const { return isExternal_; }
     wchar_t DriveLetter() const { return driveLetter_; }
+
+    HANDLE GetNotifyHandle() const {
+        std::lock_guard<std::mutex> lock(handleMutex_);
+        if (usnHandle_ != INVALID_HANDLE_VALUE) return usnHandle_;
+        return volumeHandle_;
+    }
+
+    void AbortAndReleaseHandles() {
+        abortScan_.store(true, std::memory_order_release);
+        ready_.store(false, std::memory_order_release);
+        StopUsnWatcher();
+        std::lock_guard<std::mutex> lock(handleMutex_);
+        if (usnHandle_ != INVALID_HANDLE_VALUE) {
+            CancelIoEx(usnHandle_, nullptr);
+            CloseHandle(usnHandle_);
+            usnHandle_ = INVALID_HANDLE_VALUE;
+        }
+        if (volumeHandle_ != INVALID_HANDLE_VALUE) {
+            CancelIoEx(volumeHandle_, nullptr);
+            CloseHandle(volumeHandle_);
+            volumeHandle_ = INVALID_HANDLE_VALUE;
+        }
+    }
 
     bool InitializeAndScan() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        abortScan_.store(false, std::memory_order_release);
+        isExternal_ = IsExternalOrRemovableVolume(driveLetter_);
 
         std::wstring volumePath = std::wstring(L"\\\\.\\") + driveLetter_ + L":";
-        volumeHandle_ = CreateFileW(
+        HANDLE hVol = CreateFileW(
             volumePath.c_str(), GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr
         );
-        if (volumeHandle_ == INVALID_HANDLE_VALUE) return false;
+        if (hVol == INVALID_HANDLE_VALUE) return false;
+        {
+            std::lock_guard<std::mutex> lock(handleMutex_);
+            volumeHandle_ = hVol;
+        }
 
-        usnHandle_ = CreateFileW(
-            volumePath.c_str(), GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr
-        );
-        stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        // 外接/移动硬盘不开启常驻 USN 句柄，扫描结束后立即关闭全部卷句柄以保证随时可安全弹出
+        if (!isExternal_) {
+            HANDLE hUsn = CreateFileW(
+                volumePath.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr
+            );
+            std::lock_guard<std::mutex> lock(handleMutex_);
+            usnHandle_ = hUsn;
+        }
+        if (stopEvent_ == nullptr) {
+            stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        }
 
         DWORD bytesReturned = 0;
         if (!DeviceIoControl(volumeHandle_, FSCTL_GET_NTFS_VOLUME_DATA,
-                             nullptr, 0, &volData_, sizeof(volData_), &bytesReturned, nullptr)) {
-            return false;
-        }
-        if (volData_.BytesPerSector == 0 || volData_.BytesPerCluster == 0 ||
+                             nullptr, 0, &volData_, sizeof(volData_), &bytesReturned, nullptr) ||
+            volData_.BytesPerSector == 0 || volData_.BytesPerCluster == 0 ||
             volData_.BytesPerFileRecordSegment == 0) {
+            AbortAndReleaseHandles();
             return false;
         }
 
-        QueryUsnJournalState();
-        if (!ScanRawMft()) return false;
+        if (!isExternal_) {
+            QueryUsnJournalState();
+        }
+        if (!ScanRawMft() || abortScan_.load(std::memory_order_acquire)) {
+            AbortAndReleaseHandles();
+            return false;
+        }
+
+        // 外接/移动硬盘扫描完毕立即释放卷句柄，做到零常驻占用
+        if (isExternal_) {
+            std::lock_guard<std::mutex> lock(handleMutex_);
+            if (volumeHandle_ != INVALID_HANDLE_VALUE) {
+                CloseHandle(volumeHandle_);
+                volumeHandle_ = INVALID_HANDLE_VALUE;
+            }
+        }
+
         BuildHierarchyAndAggregate();
 
         // 释放多余容量，降低常驻内存
@@ -238,7 +338,11 @@ public:
     }
 
     void StartUsnWatcher() {
-        if (!usnAvailable_ || usnHandle_ == INVALID_HANDLE_VALUE || stopEvent_ == nullptr) return;
+        if (isExternal_ || !usnAvailable_ || stopEvent_ == nullptr) return;
+        {
+            std::lock_guard<std::mutex> lock(handleMutex_);
+            if (usnHandle_ == INVALID_HANDLE_VALUE) return;
+        }
         if (watcherRunning_.exchange(true)) return;
         ResetEvent(stopEvent_);
         watcherThread_ = std::thread(&NtfsVolumeEngine::UsnWatcherLoop, this);
@@ -247,7 +351,10 @@ public:
     void StopUsnWatcher() {
         if (!watcherRunning_.exchange(false)) return;
         if (stopEvent_ != nullptr) SetEvent(stopEvent_);
-        if (usnHandle_ != INVALID_HANDLE_VALUE) CancelIoEx(usnHandle_, nullptr);
+        {
+            std::lock_guard<std::mutex> lock(handleMutex_);
+            if (usnHandle_ != INVALID_HANDLE_VALUE) CancelIoEx(usnHandle_, nullptr);
+        }
         if (watcherThread_.joinable()) watcherThread_.join();
     }
 
@@ -473,6 +580,7 @@ private:
 
             uint64_t remaining = runBytes;
             while (remaining > 0 && currentRecordIndex < totalRecords) {
+                if (abortScan_.load(std::memory_order_relaxed)) return false;
                 DWORD toRead = static_cast<DWORD>(std::min<uint64_t>(remaining, kChunkBytes));
                 DWORD bytesRead = 0;
                 if (!ReadFile(volumeHandle_, buffer.data(), toRead, &bytesRead, nullptr) || bytesRead == 0) break;
@@ -618,8 +726,14 @@ private:
         fid.Type = FileIdType;
         fid.FileId.QuadPart = static_cast<LONGLONG>(fullFrn);
 
+        HANDLE hVolLocal = INVALID_HANDLE_VALUE;
+        {
+            std::lock_guard<std::mutex> lock(handleMutex_);
+            hVolLocal = volumeHandle_;
+        }
+        if (hVolLocal == INVALID_HANDLE_VALUE) return false;
         HANDLE hFile = OpenFileById(
-            volumeHandle_, &fid, FILE_READ_ATTRIBUTES,
+            hVolLocal, &fid, FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
         );
@@ -787,6 +901,11 @@ private:
                         continue;
                     }
                 } else {
+                    if (err == ERROR_OPERATION_ABORTED || err == ERROR_INVALID_HANDLE ||
+                        err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_ACCESS_DENIED ||
+                        err == ERROR_NOT_READY || err == ERROR_JOURNAL_DELETE_IN_PROGRESS) {
+                        break;
+                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
                     continue;
                 }
@@ -847,8 +966,11 @@ private:
     USN_JOURNAL_DATA_V0   usnJournalData_{};
     USN                   nextUsn_        = 0;
     bool                  usnAvailable_   = false;
+    bool                  isExternal_     = false;
+    std::atomic<bool>     abortScan_{ false };
     std::atomic<bool>     ready_{ false };
     std::atomic<bool>     watcherRunning_{ false };
+    mutable std::mutex    handleMutex_;
 
     mutable std::shared_mutex rwLock_;
     std::vector<FsNode>   nodes_;
