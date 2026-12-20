@@ -3420,7 +3420,7 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (wParam == DBT_DEVICEQUERYREMOVE) {
                     // 安全弹出前保底中止一切外接卷扫描并释放句柄，允许系统立即弹出
                     g_app.volumes.ReleaseAllExternalDrives();
-                    RecordEvent(L"响应安全弹出，已释放外接卷句柄");
+                    PushDiagEvent(L"响应安全弹出，已释放外接卷句柄");
                 }
                 if (touchedDrive || wParam == DBT_DEVICEQUERYREMOVE) {
                     if (g_app.wakeBgEvent) SetEvent(g_app.wakeBgEvent);
