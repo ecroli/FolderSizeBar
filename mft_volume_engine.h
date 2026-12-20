@@ -31,6 +31,7 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
@@ -395,6 +396,174 @@ public:
             outEntries.resize(maxResults);
         } else {
             std::sort(outEntries.begin(), outEntries.end(), cmp);
+        }
+        return true;
+    }
+
+    // 递归统计目录下体积最大的 Top N 文件（迭代 DFS，无栈溢出风险，毫秒级内存检索）
+    bool QueryRecursiveTopFiles(const std::wstring& inputPath,
+                                uint64_t& outDirTotalSize,
+                                std::vector<ChildEntry>& outFiles,
+                                size_t maxResults = 20) const {
+        if (!IsReady()) return false;
+        std::shared_lock lock(rwLock_);
+        uint32_t dirIdx = ResolvePathLocked(inputPath);
+        if (dirIdx == kInvalidNode || dirIdx >= nodes_.size() || !nodes_[dirIdx].InUse()) return false;
+
+        outDirTotalSize = nodes_[dirIdx].totalSize;
+        outFiles.clear();
+
+        struct StackItem { uint32_t idx; std::wstring relPrefix; };
+        std::vector<StackItem> stack;
+        stack.reserve(256);
+        stack.push_back({ dirIdx, L"" });
+
+        struct FileCand { uint32_t idx; uint64_t size; std::wstring relPath; };
+        std::vector<FileCand> top;
+        top.reserve(maxResults + 1);
+        uint64_t minKept = 0;
+
+        std::vector<uint8_t> visited(nodes_.size(), 0);
+        visited[dirIdx] = 1;
+        int guard = 0;
+
+        while (!stack.empty() && guard++ < 800000) {
+            StackItem cur = std::move(stack.back());
+            stack.pop_back();
+            const auto& node = nodes_[cur.idx];
+            if (node.IsReparse()) continue;
+
+            for (uint32_t c = node.firstChild; c != kInvalidNode && c < nodes_.size(); c = nodes_[c].nextSibling) {
+                const auto& ch = nodes_[c];
+                if (!ch.InUse() || visited[c]) continue;
+                visited[c] = 1;
+
+                if (ch.IsDirectory()) {
+                    if (!ch.IsReparse()) {
+                        std::wstring subName = GetNodeNameLocked(ch);
+                        std::wstring nextPrefix = cur.relPrefix.empty() ? subName : (cur.relPrefix + L"\\" + subName);
+                        stack.push_back({ c, std::move(nextPrefix) });
+                    }
+                } else {
+                    if (ch.totalSize == 0) continue;
+                    if (top.size() < maxResults || ch.totalSize > minKept) {
+                        std::wstring fname = GetNodeNameLocked(ch);
+                        std::wstring rel = cur.relPrefix.empty() ? fname : (cur.relPrefix + L"\\" + fname);
+                        top.push_back({ c, ch.totalSize, std::move(rel) });
+                        if (top.size() > maxResults) {
+                            auto minIt = std::min_element(top.begin(), top.end(),
+                                [](const FileCand& a, const FileCand& b) { return a.size < b.size; });
+                            top.erase(minIt);
+                            minKept = std::min_element(top.begin(), top.end(),
+                                [](const FileCand& a, const FileCand& b) { return a.size < b.size; })->size;
+                        } else if (top.size() == maxResults) {
+                            minKept = std::min_element(top.begin(), top.end(),
+                                [](const FileCand& a, const FileCand& b) { return a.size < b.size; })->size;
+                        }
+                    }
+                }
+            }
+        }
+
+        std::sort(top.begin(), top.end(), [](const FileCand& a, const FileCand& b) { return a.size > b.size; });
+        for (auto& f : top) {
+            float ratio = (outDirTotalSize > 0)
+                ? static_cast<float>(static_cast<double>(f.size) / static_cast<double>(outDirTotalSize))
+                : 0.0f;
+            outFiles.push_back({ std::move(f.relPath), f.size, false, ratio });
+        }
+        return true;
+    }
+
+    // 递归按文件大类或扩展名汇总空间占用（byCategory=true 按类别，false 按扩展名）
+    bool QueryFileTypeBreakdown(const std::wstring& inputPath,
+                                uint64_t& outDirTotalSize,
+                                std::vector<ChildEntry>& outGroups,
+                                bool byCategory,
+                                size_t maxResults = 16) const {
+        if (!IsReady()) return false;
+        std::shared_lock lock(rwLock_);
+        uint32_t dirIdx = ResolvePathLocked(inputPath);
+        if (dirIdx == kInvalidNode || dirIdx >= nodes_.size() || !nodes_[dirIdx].InUse()) return false;
+
+        outDirTotalSize = nodes_[dirIdx].totalSize;
+        outGroups.clear();
+
+        auto classifyExt = [](const std::wstring& extLower) -> std::wstring {
+            if (extLower == L".mp4" || extLower == L".mkv" || extLower == L".avi" || extLower == L".mov" ||
+                extLower == L".wmv" || extLower == L".flv" || extLower == L".webm" || extLower == L".m4v" || extLower == L".ts")
+                return L"视频";
+            if (extLower == L".jpg" || extLower == L".jpeg" || extLower == L".png" || extLower == L".gif" ||
+                extLower == L".webp" || extLower == L".bmp" || extLower == L".raw" || extLower == L".psd" || extLower == L".heic" || extLower == L".svg")
+                return L"图片";
+            if (extLower == L".mp3" || extLower == L".flac" || extLower == L".wav" || extLower == L".aac" ||
+                extLower == L".ogg" || extLower == L".m4a" || extLower == L".wma")
+                return L"音频";
+            if (extLower == L".zip" || extLower == L".rar" || extLower == L".7z" || extLower == L".tar" ||
+                extLower == L".gz" || extLower == L".bz2" || extLower == L".xz" || extLower == L".iso" || extLower == L".wim")
+                return L"压缩与镜像";
+            if (extLower == L".exe" || extLower == L".msi" || extLower == L".dll" || extLower == L".sys" ||
+                extLower == L".apk" || extLower == L".msix" || extLower == L".bat" || extLower == L".cmd")
+                return L"程序与系统";
+            if (extLower == L".pdf" || extLower == L".doc" || extLower == L".docx" || extLower == L".xls" ||
+                extLower == L".xlsx" || extLower == L".ppt" || extLower == L".pptx" || extLower == L".txt" ||
+                extLower == L".md" || extLower == L".csv" || extLower == L".epub")
+                return L"文档";
+            if (extLower == L".cpp" || extLower == L".h" || extLower == L".hpp" || extLower == L".c" ||
+                extLower == L".py" || extLower == L".js" || extLower == L".ts" || extLower == L".json" ||
+                extLower == L".xml" || extLower == L".html" || extLower == L".css" || extLower == L".rs" || extLower == L".go" || extLower == L".java")
+                return L"代码与配置";
+            return L"其他";
+        };
+
+        std::unordered_map<std::wstring, uint64_t> buckets;
+        std::vector<uint32_t> stack;
+        stack.reserve(256);
+        stack.push_back(dirIdx);
+        std::vector<uint8_t> visited(nodes_.size(), 0);
+        visited[dirIdx] = 1;
+        int guard = 0;
+
+        while (!stack.empty() && guard++ < 800000) {
+            uint32_t u = stack.back();
+            stack.pop_back();
+            const auto& node = nodes_[u];
+            if (node.IsReparse()) continue;
+
+            for (uint32_t c = node.firstChild; c != kInvalidNode && c < nodes_.size(); c = nodes_[c].nextSibling) {
+                const auto& ch = nodes_[c];
+                if (!ch.InUse() || visited[c]) continue;
+                visited[c] = 1;
+                if (ch.IsDirectory()) {
+                    if (!ch.IsReparse()) stack.push_back(c);
+                } else if (ch.totalSize > 0) {
+                    std::wstring name = GetNodeNameLocked(ch);
+                    size_t dot = name.find_last_of(L'.');
+                    std::wstring ext = (dot != std::wstring::npos && dot + 1 < name.size() && dot > 0)
+                        ? ToLower(name.substr(dot))
+                        : L"(无扩展名)";
+                    std::wstring key = byCategory ? classifyExt(ext) : ext;
+                    buckets[key] += ch.totalSize;
+                }
+            }
+        }
+
+        for (auto& kv : buckets) {
+            float ratio = (outDirTotalSize > 0)
+                ? static_cast<float>(static_cast<double>(kv.second) / static_cast<double>(outDirTotalSize))
+                : 0.0f;
+            outGroups.push_back({ kv.first, kv.second, false, ratio });
+        }
+
+        auto cmp = [](const ChildEntry& a, const ChildEntry& b) {
+            if (a.size != b.size) return a.size > b.size;
+            return a.name < b.name;
+        };
+        if (maxResults > 0 && outGroups.size() > maxResults) {
+            std::partial_sort(outGroups.begin(), outGroups.begin() + maxResults, outGroups.end(), cmp);
+            outGroups.resize(maxResults);
+        } else {
+            std::sort(outGroups.begin(), outGroups.end(), cmp);
         }
         return true;
     }

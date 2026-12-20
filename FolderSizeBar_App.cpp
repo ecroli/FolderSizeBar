@@ -166,6 +166,17 @@ constexpr int IDC_BTN_BROWSE_ERROR   = 3045;
 constexpr int IDC_BTN_SAVE           = 3050;
 constexpr int IDC_BTN_RESET          = 3051;
 constexpr int IDC_BTN_OPEN_LOGS      = 3052;
+constexpr int IDC_COMBO_LCLICK_MODE  = 3053;
+constexpr int IDC_COMBO_MCLICK_MODE  = 3054;
+constexpr int IDC_COMBO_SEG_LABEL    = 3055;
+constexpr int IDC_BTN_PREVIEW        = 3056;
+constexpr int IDC_BTN_EXPORT_CFG     = 3057;
+constexpr int IDC_BTN_IMPORT_CFG     = 3058;
+constexpr int IDC_LBL_LCLICK         = 3230;
+constexpr int IDC_LBL_MCLICK         = 3231;
+constexpr int IDC_LBL_SEG_LABEL      = 3232;
+constexpr int kHotkeyToggleBarId     = 9001;
+constexpr UINT kMenuRefreshDrive     = 1005;
 
 constexpr int kPropCount = 6;
 enum PropFieldId : int {
@@ -234,8 +245,11 @@ struct UserSettings {
     int          labelWidthMode         = 0;
     int          labelMaxWidth          = 420;
 
-    int          bottomDockMode         = 0;    // 0=窗口底部内嵌重叠, 1=窗口底部外侧贴靠
-    int          rightClickMode         = 0;    // 0=快捷菜单, 1=系统原生右键菜单, 2=文件夹直接弹出空间图示
+    int          bottomDockMode         = 0;    // 0=窗口底部内嵌, 1=窗口底部外贴
+    int          leftClickMode          = 0;    // 0=打开, 1=目录占比视图, 2=复制路径, 3=无操作
+    int          middleClickMode        = 0;    // 0=目录占比视图, 1=复制路径, 2=定位所在位置, 3=系统右键菜单, 4=无操作
+    int          rightClickMode         = 0;    // 0=快捷菜单, 1=系统原生右键菜单, 2=目录占比视图
+    int          segLabelMode           = 0;    // 0=名称+占比, 1=名称+大小, 2=名称+大小+占比, 3=仅名称
     bool         autoStart              = false;
 
     int          settingsTheme          = 0;    // 0=跟随系统, 1=浅色简约, 2=深色护眼
@@ -387,12 +401,14 @@ std::wstring SerializePropOrder(const std::array<int, kPropCount>& order) {
     return oss.str();
 }
 
-UserSettings LoadUserSettings() {
+UserSettings LoadUserSettingsFrom(const std::wstring& ini) {
     UserSettings s{};
-    std::wstring ini = GetIniPath();
     s.customIdleTitle = ReadIniStr(L"General", L"CustomIdleTitle", s.customIdleTitle, ini);
     s.autoStart       = GetPrivateProfileIntW(L"General", L"AutoStart", 0, ini.c_str()) != 0;
+    s.leftClickMode   = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"LeftClickMode", 0, ini.c_str())), 0, 3);
+    s.middleClickMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"MiddleClickMode", 0, ini.c_str())), 0, 4);
     s.rightClickMode  = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"RightClickMode", 0, ini.c_str())), 0, 2);
+    s.segLabelMode    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"SegLabelMode", 0, ini.c_str())), 0, 3);
 
     s.fontNameCN = ReadIniStr(L"Font", L"FontNameCN", s.fontNameCN, ini);
     s.fontNameEN = ReadIniStr(L"Font", L"FontNameEN", s.fontNameEN, ini);
@@ -440,11 +456,17 @@ UserSettings LoadUserSettings() {
     return s;
 }
 
-void SaveUserSettings(const UserSettings& s) {
-    std::wstring ini = GetIniPath();
+UserSettings LoadUserSettings() {
+    return LoadUserSettingsFrom(GetIniPath());
+}
+
+void SaveUserSettingsTo(const UserSettings& s, const std::wstring& ini) {
     WritePrivateProfileStringW(L"General", L"CustomIdleTitle", s.customIdleTitle.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"AutoStart", s.autoStart ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"General", L"LeftClickMode", std::to_wstring(s.leftClickMode).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"General", L"MiddleClickMode", std::to_wstring(s.middleClickMode).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"RightClickMode", std::to_wstring(s.rightClickMode).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Appearance", L"SegLabelMode", std::to_wstring(s.segLabelMode).c_str(), ini.c_str());
 
     WritePrivateProfileStringW(L"Font", L"FontNameCN", s.fontNameCN.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Font", L"FontNameEN", s.fontNameEN.c_str(), ini.c_str());
@@ -487,6 +509,10 @@ void SaveUserSettings(const UserSettings& s) {
     WritePrivateProfileStringW(L"Icons", L"Idle", s.iconPathIdle.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Icons", L"FileProp", s.iconPathFileProp.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Icons", L"Error", s.iconPathError.c_str(), ini.c_str());
+}
+
+void SaveUserSettings(const UserSettings& s) {
+    SaveUserSettingsTo(s, GetIniPath());
 }
 
 // ----------------------------------------------------------------------------
@@ -791,6 +817,45 @@ public:
         }
         if (!eng->IsReady()) return 1;
         return eng->QueryDirectory(path, outTotal, outEntries, maxItems) ? 0 : 2;
+    }
+
+    int QueryTopFiles(const std::wstring& path, uint64_t& outTotal, std::vector<fsbar::engine::ChildEntry>& outFiles, size_t maxItems = 20) const {
+        if (path.size() < 2 || path[1] != L':' || !std::iswalpha(path[0])) return 2;
+        wchar_t letter = static_cast<wchar_t>(std::towupper(path[0]));
+        std::shared_ptr<fsbar::engine::NtfsVolumeEngine> eng;
+        {
+            std::shared_lock lock(rwLock_);
+            auto it = volumes_.find(letter);
+            if (it == volumes_.end()) return 2;
+            eng = it->second;
+        }
+        if (!eng->IsReady()) return 1;
+        return eng->QueryRecursiveTopFiles(path, outTotal, outFiles, maxItems) ? 0 : 2;
+    }
+
+    int QueryTypeBreakdown(const std::wstring& path, uint64_t& outTotal, std::vector<fsbar::engine::ChildEntry>& outGroups, bool byCategory, size_t maxItems = 16) const {
+        if (path.size() < 2 || path[1] != L':' || !std::iswalpha(path[0])) return 2;
+        wchar_t letter = static_cast<wchar_t>(std::towupper(path[0]));
+        std::shared_ptr<fsbar::engine::NtfsVolumeEngine> eng;
+        {
+            std::shared_lock lock(rwLock_);
+            auto it = volumes_.find(letter);
+            if (it == volumes_.end()) return 2;
+            eng = it->second;
+        }
+        if (!eng->IsReady()) return 1;
+        return eng->QueryFileTypeBreakdown(path, outTotal, outGroups, byCategory, maxItems) ? 0 : 2;
+    }
+
+    // 一键刷新指定盘符索引（主要用于外接盘释放快照后重新扫描，扫完仍立即释放句柄）
+    bool RefreshDrive(wchar_t letter) {
+        letter = static_cast<wchar_t>(std::towupper(letter));
+        ReleaseDrive(letter);
+        return TryStartOnDemandExternalScan(letter);
+    }
+
+    bool IsDriveExternal(wchar_t letter) const {
+        return fsbar::engine::IsExternalOrRemovableVolume(static_cast<wchar_t>(std::towupper(letter)));
     }
 
 private:
@@ -1151,13 +1216,24 @@ struct DirDataSnapshot {
     SelectedItemDetails                    selectedItem;
 };
 
+struct BreadcrumbItem {
+    std::wstring   label;
+    std::wstring   fullPath;
+    Gdiplus::RectF rect;
+};
+
 struct SubdirPopupState {
-    HWND                                   hwnd       = nullptr;
+    HWND                                   hwnd         = nullptr;
     std::wstring                           dirPath;
-    uint64_t                               totalSize  = 0;
+    uint64_t                               totalSize    = 0;
+    int                                    viewMode     = 0; // 0=子项, 1=类型, 2=扩展名, 3=大文件
     std::vector<fsbar::engine::ChildEntry> entries;
     std::vector<Gdiplus::RectF>            rowRects;
-    int                                    hoveredRow = -1;
+    std::vector<Gdiplus::RectF>            tabRects;
+    std::vector<BreadcrumbItem>            crumbs;
+    int                                    hoveredRow   = -1;
+    int                                    hoveredTab   = -1;
+    int                                    hoveredCrumb = -1;
 };
 
 struct AppState {
@@ -1210,6 +1286,7 @@ struct AppState {
     Gdiplus::RectF        leftLabelRect{};
     std::wstring          leftFullTooltip;
     std::wstring          lastTooltipText;
+    std::atomic<bool>     nonNtfsScanBusy{ false };
     int                   hoveredIdx      = -2;
 
     // 设置窗口暂存状态与主题画刷
@@ -1843,8 +1920,61 @@ void DrawStateIcon(Gdiplus::Graphics& g, AppVisualState st, const Gdiplus::RectF
 }
 
 // ----------------------------------------------------------------------------
-// 子目录磁盘空间占用图示弹窗 (Fluent 卡片式可视化)
+// 子目录磁盘空间占用弹窗（面包屑导航 + 4视图切换 + 键盘快捷键）
 // ----------------------------------------------------------------------------
+std::wstring GetParentDirectoryPath(const std::wstring& path) {
+    if (path.size() <= 3) return path;
+    std::wstring p = path;
+    while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+    size_t pos = p.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) return p;
+    if (pos <= 2) return p.substr(0, 2) + L"\\";
+    return p.substr(0, pos);
+}
+
+void ReloadSubdirPopupData(const std::wstring& dirPath, int viewMode) {
+    auto& pop = g_app.subdirPopup;
+    pop.dirPath  = dirPath;
+    pop.viewMode = std::clamp(viewMode, 0, 3);
+    pop.entries.clear();
+    pop.totalSize  = 0;
+    pop.hoveredRow = -1;
+
+    if (pop.viewMode == 0) {
+        g_app.volumes.QueryTop(dirPath, pop.totalSize, pop.entries, 14);
+    } else if (pop.viewMode == 1) {
+        g_app.volumes.QueryTypeBreakdown(dirPath, pop.totalSize, pop.entries, true, 14);
+    } else if (pop.viewMode == 2) {
+        g_app.volumes.QueryTypeBreakdown(dirPath, pop.totalSize, pop.entries, false, 14);
+    } else {
+        g_app.volumes.QueryTopFiles(dirPath, pop.totalSize, pop.entries, 14);
+    }
+
+    pop.crumbs.clear();
+    if (dirPath.size() >= 2 && dirPath[1] == L':') {
+        std::wstring root = dirPath.substr(0, 2) + L"\\";
+        pop.crumbs.push_back({ dirPath.substr(0, 2), root, Gdiplus::RectF{} });
+        size_t pos = 2;
+        while (pos < dirPath.size() && (dirPath[pos] == L'\\' || dirPath[pos] == L'/')) ++pos;
+        std::wstring acc = root;
+        while (pos < dirPath.size()) {
+            size_t next = dirPath.find_first_of(L"\\/", pos);
+            std::wstring part = (next == std::wstring::npos) ? dirPath.substr(pos) : dirPath.substr(pos, next - pos);
+            if (!part.empty()) {
+                if (!acc.empty() && acc.back() != L'\\') acc.push_back(L'\\');
+                acc += part;
+                pop.crumbs.push_back({ part, acc, Gdiplus::RectF{} });
+            }
+            if (next == std::wstring::npos) break;
+            pos = next + 1;
+        }
+    }
+
+    if (pop.hwnd && IsWindow(pop.hwnd)) {
+        InvalidateRect(pop.hwnd, nullptr, FALSE);
+    }
+}
+
 void PaintSubdirPopup(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC hdc = BeginPaint(hwnd, &ps);
@@ -1871,6 +2001,7 @@ void PaintSubdirPopup(HWND hwnd) {
     Gdiplus::Color textCol   = isDark ? Gdiplus::Color(255, 240, 242, 248) : Gdiplus::Color(255, 24, 28, 36);
     Gdiplus::Color subCol    = isDark ? Gdiplus::Color(255, 162, 170, 184) : Gdiplus::Color(255, 96, 104, 118);
     Gdiplus::Color borderCol = isDark ? Gdiplus::Color(255, 66, 72, 86)    : Gdiplus::Color(255, 206, 212, 222);
+    Gdiplus::Color accentCol = isDark ? Gdiplus::Color(255, 76, 160, 255)  : Gdiplus::Color(255, 26, 115, 232);
 
     Gdiplus::Graphics g(memDc);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -1890,23 +2021,73 @@ void PaintSubdirPopup(HWND hwnd) {
     Gdiplus::SolidBrush subBr(subCol);
     Gdiplus::SolidBrush cardBr(cardCol);
     Gdiplus::SolidBrush trackBr(trackCol);
+    Gdiplus::SolidBrush accentBr(accentCol);
 
-    const auto& pop = g_app.subdirPopup;
+    auto& pop = g_app.subdirPopup;
     std::wstring title = L"目录占用 · 共 " + FormatBytes(pop.totalSize);
-    DrawMixedFontString(g, title, hdrCN, hdrEN, Gdiplus::RectF(16.0f, 12.0f, static_cast<float>(w - 32), 22.0f), textBr);
-    DrawMixedFontString(g, pop.dirPath + L"  ·  单击打开，Esc 关闭", rowCN, rowEN,
-                        Gdiplus::RectF(16.0f, 36.0f, static_cast<float>(w - 32), 18.0f), subBr);
+    DrawMixedFontString(g, title, hdrCN, hdrEN, Gdiplus::RectF(16.0f, 10.0f, 220.0f, 24.0f), textBr);
+
+    const wchar_t* kTabNames[4] = { L"子项", L"类型", L"扩展名", L"大文件" };
+    pop.tabRects.clear();
+    float tabRight = static_cast<float>(w - 14);
+    float tabW = 60.0f;
+    float tabGap = 6.0f;
+    for (int t = 3; t >= 0; --t) {
+        Gdiplus::RectF tRc(tabRight - tabW, 10.0f, tabW, 24.0f);
+        tabRight -= (tabW + tabGap);
+        pop.tabRects.insert(pop.tabRects.begin(), tRc);
+    }
+    for (int t = 0; t < 4; ++t) {
+        bool active = (pop.viewMode == t);
+        bool hov    = (pop.hoveredTab == t);
+        if (active || hov) {
+            Gdiplus::GraphicsPath tp;
+            BuildRoundedPath(tp, pop.tabRects[t], 5.0f);
+            Gdiplus::SolidBrush tb(active ? accentCol : cardCol);
+            g.FillPath(&tb, &tp);
+        }
+        Gdiplus::SolidBrush txtB(active ? Gdiplus::Color(255, 255, 255, 255) : (hov ? textCol : subCol));
+        DrawMixedFontString(g, kTabNames[t], rowCN, rowEN, pop.tabRects[t], txtB, true);
+    }
+
+    float cx = 16.0f;
+    float crumbY = 38.0f;
+    float maxCrumbX = static_cast<float>(w - 244);
+    for (size_t i = 0; i < pop.crumbs.size(); ++i) {
+        auto& cr = pop.crumbs[i];
+        Gdiplus::SizeF sz = MeasureMixedFont(g, cr.label, rowCN, rowEN);
+        float cw = std::min(sz.Width + 10.0f, 118.0f);
+        if (cx + cw > maxCrumbX && i > 0 && i + 1 < pop.crumbs.size()) {
+            cr.rect = Gdiplus::RectF{};
+            continue;
+        }
+        cr.rect = Gdiplus::RectF(cx, crumbY, cw, 20.0f);
+        if (static_cast<int>(i) == pop.hoveredCrumb) {
+            Gdiplus::GraphicsPath cp;
+            BuildRoundedPath(cp, cr.rect, 4.0f);
+            g.FillPath(&cardBr, &cp);
+        }
+        DrawMixedFontString(g, cr.label, rowCN, rowEN, cr.rect,
+                            (i + 1 == pop.crumbs.size()) ? textBr : accentBr, true);
+        cx += cw;
+        if (i + 1 < pop.crumbs.size()) {
+            DrawMixedFontString(g, L"›", rowCN, rowEN, Gdiplus::RectF(cx, crumbY, 12.0f, 20.0f), subBr, true);
+            cx += 12.0f;
+        }
+    }
+    DrawMixedFontString(g, L"1-4 切换 · Backspace 上级 · Esc 关闭", rowCN, rowEN,
+                        Gdiplus::RectF(static_cast<float>(w - 236), crumbY, 222.0f, 20.0f), subBr, false);
 
     Gdiplus::Pen divPen(borderCol, 1.0f);
-    g.DrawLine(&divPen, 16.0f, 60.0f, static_cast<float>(w - 16), 60.0f);
+    g.DrawLine(&divPen, 16.0f, 64.0f, static_cast<float>(w - 16), 64.0f);
 
-    g_app.subdirPopup.rowRects.clear();
-    float curY = 68.0f;
-    float rowH = 28.0f;
-    float barMaxW = std::max(100.0f, static_cast<float>(w) - 290.0f);
+    pop.rowRects.clear();
+    float curY = 72.0f;
+    float rowH = 27.0f;
+    float barMaxW = std::max(100.0f, static_cast<float>(w) - 310.0f);
 
     int dirRank = 0, fileRank = 0;
-    size_t maxRows = std::min<size_t>(pop.entries.size(), 12);
+    size_t maxRows = std::min<size_t>(pop.entries.size(), 14);
     if (maxRows == 0) {
         DrawMixedFontString(g, L"当前目录为空或无 NTFS 索引", rowCN, rowEN,
                             Gdiplus::RectF(16.0f, curY, static_cast<float>(w - 32), 26.0f), subBr);
@@ -1914,7 +2095,7 @@ void PaintSubdirPopup(HWND hwnd) {
         for (size_t i = 0; i < maxRows; ++i) {
             const auto& e = pop.entries[i];
             Gdiplus::RectF rRect(12.0f, curY, static_cast<float>(w - 24), rowH - 2.0f);
-            g_app.subdirPopup.rowRects.push_back(rRect);
+            pop.rowRects.push_back(rRect);
 
             if (static_cast<int>(i) == pop.hoveredRow) {
                 Gdiplus::GraphicsPath hp;
@@ -1924,29 +2105,27 @@ void PaintSubdirPopup(HWND hwnd) {
 
             int rank = e.isDirectory ? dirRank++ : fileRank++;
             Gdiplus::Color segCol = PickSegmentColor(cfg, isDark, e.isDirectory, static_cast<int>(i), rank);
-
-            // 类型微圆点 + 名称
             Gdiplus::SolidBrush dotBr(segCol);
-            g.FillEllipse(&dotBr, 20.0f, curY + 9.0f, 8.0f, 8.0f);
+            g.FillEllipse(&dotBr, 20.0f, curY + 8.5f, 8.0f, 8.0f);
 
-            std::wstring label = (e.isDirectory ? L"[目录] " : L"[文件] ") + e.name;
-            DrawMixedFontString(g, label, rowCN, rowEN, Gdiplus::RectF(34.0f, curY, 158.0f, rowH - 2.0f), textBr);
+            std::wstring prefix = (pop.viewMode == 0) ? (e.isDirectory ? L"[目录] " : L"[文件] ") : L"";
+            DrawMixedFontString(g, prefix + e.name, rowCN, rowEN,
+                                Gdiplus::RectF(34.0f, curY, 174.0f, rowH - 2.0f), textBr);
 
-            Gdiplus::RectF trackRc(198.0f, curY + 6.0f, barMaxW, rowH - 14.0f);
+            Gdiplus::RectF trackRc(214.0f, curY + 6.0f, barMaxW, rowH - 14.0f);
             Gdiplus::GraphicsPath trPath;
             BuildRoundedPath(trPath, trackRc, 5.0f);
             g.FillPath(&trackBr, &trPath);
 
             float fillW = std::max(5.0f, barMaxW * std::clamp(e.ratio, 0.0f, 1.0f));
-            Gdiplus::RectF fillRc(198.0f, curY + 6.0f, fillW, rowH - 14.0f);
+            Gdiplus::RectF fillRc(214.0f, curY + 6.0f, fillW, rowH - 14.0f);
             DrawStyledSegment(g, fillRc, segCol, cfg.barStyle == 3 ? 0 : cfg.barStyle, 5.0f, false);
 
             std::wostringstream szOss;
             szOss << FormatBytes(e.size) << L" (" << std::fixed << std::setprecision(1) << (e.ratio * 100.0f) << L"%)";
             DrawMixedFontString(g, szOss.str(), rowCN, rowEN,
-                                Gdiplus::RectF(206.0f + barMaxW, curY, static_cast<float>(w) - (216.0f + barMaxW), rowH - 2.0f),
+                                Gdiplus::RectF(222.0f + barMaxW, curY, static_cast<float>(w) - (232.0f + barMaxW), rowH - 2.0f),
                                 subBr);
-
             curY += rowH;
         }
     }
@@ -1968,31 +2147,75 @@ LRESULT CALLBACK SubdirPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case WM_MOUSEMOVE: {
             float x = static_cast<float>(LOWORD(lParam));
             float y = static_cast<float>(HIWORD(lParam));
-            int hit = -1;
-            for (size_t i = 0; i < g_app.subdirPopup.rowRects.size(); ++i) {
-                if (g_app.subdirPopup.rowRects[i].Contains(x, y)) { hit = static_cast<int>(i); break; }
+            auto& pop = g_app.subdirPopup;
+            int hitRow = -1, hitTab = -1, hitCrumb = -1;
+            for (size_t i = 0; i < pop.tabRects.size(); ++i) {
+                if (pop.tabRects[i].Contains(x, y)) { hitTab = static_cast<int>(i); break; }
             }
-            if (hit != g_app.subdirPopup.hoveredRow) {
-                g_app.subdirPopup.hoveredRow = hit;
+            for (size_t i = 0; i < pop.crumbs.size(); ++i) {
+                if (pop.crumbs[i].rect.Width > 0 && pop.crumbs[i].rect.Contains(x, y)) { hitCrumb = static_cast<int>(i); break; }
+            }
+            for (size_t i = 0; i < pop.rowRects.size(); ++i) {
+                if (pop.rowRects[i].Contains(x, y)) { hitRow = static_cast<int>(i); break; }
+            }
+            if (hitRow != pop.hoveredRow || hitTab != pop.hoveredTab || hitCrumb != pop.hoveredCrumb) {
+                pop.hoveredRow = hitRow;
+                pop.hoveredTab = hitTab;
+                pop.hoveredCrumb = hitCrumb;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         }
 
         case WM_LBUTTONUP: {
-            int idx = g_app.subdirPopup.hoveredRow;
-            if (idx >= 0 && idx < static_cast<int>(g_app.subdirPopup.entries.size())) {
-                std::wstring target = g_app.subdirPopup.dirPath;
-                if (!target.empty() && target.back() != L'\\') target.push_back(L'\\');
-                target += g_app.subdirPopup.entries[static_cast<size_t>(idx)].name;
-                ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                DestroyWindow(hwnd);
+            auto& pop = g_app.subdirPopup;
+            if (pop.hoveredTab >= 0 && pop.hoveredTab <= 3) {
+                ReloadSubdirPopupData(pop.dirPath, pop.hoveredTab);
+                return 0;
+            }
+            if (pop.hoveredCrumb >= 0 && pop.hoveredCrumb < static_cast<int>(pop.crumbs.size())) {
+                ReloadSubdirPopupData(pop.crumbs[static_cast<size_t>(pop.hoveredCrumb)].fullPath, pop.viewMode);
+                return 0;
+            }
+            int idx = pop.hoveredRow;
+            if (idx >= 0 && idx < static_cast<int>(pop.entries.size())) {
+                const auto& entry = pop.entries[static_cast<size_t>(idx)];
+                if (pop.viewMode == 0 && entry.isDirectory) {
+                    std::wstring nextDir = pop.dirPath;
+                    if (!nextDir.empty() && nextDir.back() != L'\\') nextDir.push_back(L'\\');
+                    nextDir += entry.name;
+                    ReloadSubdirPopupData(nextDir, 0);
+                } else if (pop.viewMode == 0 || pop.viewMode == 3) {
+                    std::wstring target = pop.dirPath;
+                    if (!target.empty() && target.back() != L'\\') target.push_back(L'\\');
+                    target += entry.name;
+                    std::wstring arg = L"/select,\"" + target + L"\"";
+                    ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+                    DestroyWindow(hwnd);
+                }
             }
             return 0;
         }
 
         case WM_KEYDOWN:
-            if (wParam == VK_ESCAPE) DestroyWindow(hwnd);
+            if (wParam == VK_ESCAPE) {
+                DestroyWindow(hwnd);
+            } else if (wParam == VK_BACK) {
+                std::wstring parent = GetParentDirectoryPath(g_app.subdirPopup.dirPath);
+                if (parent != g_app.subdirPopup.dirPath) ReloadSubdirPopupData(parent, g_app.subdirPopup.viewMode);
+            } else if (wParam == '1') {
+                ReloadSubdirPopupData(g_app.subdirPopup.dirPath, 0);
+            } else if (wParam == '2') {
+                ReloadSubdirPopupData(g_app.subdirPopup.dirPath, 1);
+            } else if (wParam == '3') {
+                ReloadSubdirPopupData(g_app.subdirPopup.dirPath, 2);
+            } else if (wParam == '4') {
+                ReloadSubdirPopupData(g_app.subdirPopup.dirPath, 3);
+            } else if (wParam == VK_F5) {
+                if (g_app.subdirPopup.dirPath.size() >= 2 && g_app.subdirPopup.dirPath[1] == L':') {
+                    g_app.volumes.RefreshDrive(g_app.subdirPopup.dirPath[0]);
+                }
+            }
             return 0;
 
         case WM_ACTIVATE:
@@ -2006,17 +2229,10 @@ LRESULT CALLBACK SubdirPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void ShowSubdirVisualPopup(const std::wstring& dirPath, POINT anchorPt) {
+void ShowSubdirVisualPopup(const std::wstring& dirPath, POINT anchorPt, int initialMode = 0) {
     if (g_app.subdirPopup.hwnd && IsWindow(g_app.subdirPopup.hwnd)) DestroyWindow(g_app.subdirPopup.hwnd);
 
-    uint64_t totalSz = 0;
-    std::vector<fsbar::engine::ChildEntry> entries;
-    g_app.volumes.QueryTop(dirPath, totalSz, entries, 12);
-
-    g_app.subdirPopup.dirPath    = dirPath;
-    g_app.subdirPopup.totalSize  = totalSz;
-    g_app.subdirPopup.entries    = std::move(entries);
-    g_app.subdirPopup.hoveredRow = -1;
+    ReloadSubdirPopupData(dirPath, initialMode);
 
     static bool reg = false;
     if (!reg) {
@@ -2030,9 +2246,8 @@ void ShowSubdirVisualPopup(const std::wstring& dirPath, POINT anchorPt) {
         reg = true;
     }
 
-    int rows = std::max(1, static_cast<int>(std::min<size_t>(g_app.subdirPopup.entries.size(), 12)));
-    int popW = 568;
-    int popH = 80 + rows * 28;
+    int popW = 636;
+    int popH = 78 + 14 * 27;
 
     HMONITOR hMon = MonitorFromPoint(anchorPt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{ sizeof(mi) };
@@ -2092,6 +2307,82 @@ void ShowNativeShellContextMenu(HWND owner, const std::wstring& fullPath, POINT 
         pParent->Release();
     }
     CoTaskMemFree(pidlFull);
+}
+
+void RunNonNtfsOnDemandScan(const std::wstring& dirPath) {
+    if (dirPath.empty() || g_app.nonNtfsScanBusy.exchange(true)) return;
+    std::thread([dirPath]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        std::wstring pattern = dirPath;
+        if (pattern.back() != L'\\') pattern.push_back(L'\\');
+        pattern += L"*";
+
+        std::vector<fsbar::engine::ChildEntry> items;
+        uint64_t total = 0;
+        WIN32_FIND_DATAW fd{};
+        HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            int guard = 0;
+            do {
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                uint64_t sz = 0;
+                if (!isDir) {
+                    sz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+                    total += sz;
+                }
+                items.push_back({ fd.cFileName, sz, isDir, 0.0f });
+            } while (FindNextFileW(hFind, &fd) && guard++ < 4000);
+            FindClose(hFind);
+        }
+        for (auto& it : items) {
+            it.ratio = (total > 0) ? static_cast<float>(static_cast<double>(it.size) / static_cast<double>(total)) : 0.0f;
+        }
+        std::sort(items.begin(), items.end(), [](const fsbar::engine::ChildEntry& a, const fsbar::engine::ChildEntry& b) {
+            if (a.size != b.size) return a.size > b.size;
+            return a.name < b.name;
+        });
+        if (items.size() > 16) items.resize(16);
+
+        {
+            std::lock_guard lock(g_app.dataMutex);
+            g_app.sharedData.currentPath  = dirPath;
+            g_app.sharedData.dirTotalSize = total;
+            g_app.sharedData.entries      = std::move(items);
+            g_app.sharedData.queryState   = 0;
+        }
+        if (g_app.hwndBar && IsWindow(g_app.hwndBar)) PostMessageW(g_app.hwndBar, WM_APP_DATA_READY, 0, 0);
+        g_app.nonNtfsScanBusy.store(false);
+    }).detach();
+}
+
+void HandleSegmentLeftClick(HWND hwnd, const BarSegment& seg, POINT screenPt) {
+    if (seg.isOthers || seg.fullPath.empty()) return;
+    int mode = 0;
+    { std::shared_lock lock(g_app.settingsMutex); mode = g_app.settings.leftClickMode; }
+    if (mode == 0) {
+        if (seg.isDirectory) ShellExecuteW(nullptr, L"open", seg.fullPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (mode == 1) {
+        if (seg.isDirectory) ShowSubdirVisualPopup(seg.fullPath, screenPt, 0);
+    } else if (mode == 2) {
+        CopyTextToClipboard(hwnd, seg.fullPath);
+    }
+}
+
+void HandleSegmentMiddleClick(HWND hwnd, const BarSegment& seg, POINT screenPt) {
+    if (seg.isOthers || seg.fullPath.empty()) return;
+    int mode = 0;
+    { std::shared_lock lock(g_app.settingsMutex); mode = g_app.settings.middleClickMode; }
+    if (mode == 0) {
+        if (seg.isDirectory) ShowSubdirVisualPopup(seg.fullPath, screenPt, 0);
+    } else if (mode == 1) {
+        CopyTextToClipboard(hwnd, seg.fullPath);
+    } else if (mode == 2) {
+        std::wstring arg = L"/select,\"" + seg.fullPath + L"\"";
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+    } else if (mode == 3) {
+        ShowNativeShellContextMenu(hwnd, seg.fullPath, screenPt);
+    }
 }
 
 void HandleSegmentRightClick(HWND hwnd, const BarSegment& seg, POINT screenPt) {
@@ -2549,6 +2840,9 @@ void PaintBar(HWND hwnd) {
                 << L" (" << std::fixed << std::setprecision(1) << (he.ratio * 100.0f) << L"%)";
             leftLabel = oss.str();
         }
+    } else if (!data.currentPath.empty()) {
+        leftLabel = L"非 NTFS / 网盘 · 点击按需统计";
+        g_app.leftFullTooltip = data.currentPath + L"\n点击左侧标签执行单次轻量统计（仅统计当前层文件，不常驻后台）";
     } else {
         leftLabel = cfg.customIdleTitle.empty() ? L"空间条" : cfg.customIdleTitle;
         g_app.leftFullTooltip = leftLabel;
@@ -2636,7 +2930,11 @@ void PaintBar(HWND hwnd) {
 
         if (seg.rect.Width >= 56.0f) {
             std::wostringstream oss;
-            oss << seg.name << L" " << static_cast<int>(seg.ratio * 100.0f + 0.5f) << L"%";
+            oss << seg.name;
+            int pct = static_cast<int>(seg.ratio * 100.0f + 0.5f);
+            if (cfg.segLabelMode == 0) oss << L" " << pct << L"%";
+            else if (cfg.segLabelMode == 1) oss << L" " << FormatBytes(seg.size);
+            else if (cfg.segLabelMode == 2) oss << L" " << FormatBytes(seg.size) << L" (" << pct << L"%)";
             Gdiplus::RectF txtRc(seg.rect.X + 6.0f, seg.rect.Y, seg.rect.Width - 12.0f, seg.rect.Height);
             Gdiplus::Color txtCol = (cfg.barStyle == 3) ? textColor : PickContrastTextColor(seg.color);
             Gdiplus::SolidBrush segTxtBr(txtCol);
@@ -2796,7 +3094,7 @@ void LayoutSettingsWindow(HWND hwnd) {
     // 左栏三组精确分配高度，严格保证总高度 == availH，永不越界遮挡底部按钮
     constexpr int kMinApp  = 228;
     constexpr int kMinFont = 146;
-    constexpr int kMinDock = 116;
+    constexpr int kMinDock = 148;
     int extraH = std::max(0, availH - (kMinApp + kMinFont + kMinDock + pad * 2));
     int hApp   = kMinApp  + extraH * 42 / 100;
     int hFont  = kMinFont + extraH * 30 / 100;
@@ -2893,6 +3191,15 @@ void LayoutSettingsWindow(HWND hwnd) {
     int autoX = ix + 70 + themeComboW + 12;
     mv(IDC_CHK_AUTO_START,  autoX, d3 + 2, std::max(76, ix + iw - autoX), 22);
 
+    int d4 = yDock + 114;
+    int col3W = (iw - 12) / 3;
+    mv(IDC_LBL_LCLICK,        ix, d4 + 3, 34, 20);
+    mv(IDC_COMBO_LCLICK_MODE, ix + 34, d4, col3W - 34, 110);
+    mv(IDC_LBL_MCLICK,        ix + col3W + 6, d4 + 3, 34, 20);
+    mv(IDC_COMBO_MCLICK_MODE, ix + col3W + 40, d4, col3W - 34, 110);
+    mv(IDC_LBL_SEG_LABEL,     ix + col3W * 2 + 12, d4 + 3, 34, 20);
+    mv(IDC_COMBO_SEG_LABEL,   ix + col3W * 2 + 46, d4, iw - (col3W * 2 + 46), 110);
+
     // 右栏：属性栏（自适应伸缩）+ 图标（固定 214px），底部与左栏精确齐平
     int hIcons = 214;
     int hProps = std::max(184, availH - hIcons - pad);
@@ -2918,9 +3225,12 @@ void LayoutSettingsWindow(HWND hwnd) {
 
     // 底部操作栏
     int fy = ch - footerH + 6;
-    mv(IDC_BTN_SAVE,      pad,            fy, 124, 34);
-    mv(IDC_BTN_RESET,     pad + 136,      fy, 104, 34);
-    mv(IDC_BTN_OPEN_LOGS, cw - pad - 148, fy, 148, 34);
+    mv(IDC_BTN_SAVE,       pad,            fy, 106, 34);
+    mv(IDC_BTN_PREVIEW,    pad + 114,      fy, 74,  34);
+    mv(IDC_BTN_RESET,      pad + 196,      fy, 84,  34);
+    mv(IDC_BTN_IMPORT_CFG, cw - pad - 284, fy, 74,  34);
+    mv(IDC_BTN_EXPORT_CFG, cw - pad - 202, fy, 74,  34);
+    mv(IDC_BTN_OPEN_LOGS,  cw - pad - 120, fy, 120, 34);
 
     if (hdwp) EndDeferWindowPos(hdwp);
 
@@ -2954,7 +3264,10 @@ void PopulateSettingsControls(HWND hwnd, const UserSettings& cur) {
     SetDlgItemTextW(hwnd, IDC_EDIT_IDLE_TITLE, cur.customIdleTitle.c_str());
 
     SendDlgItemMessageW(hwnd, IDC_COMBO_BOTTOM_DOCK, CB_SETCURSEL, cur.bottomDockMode, 0);
+    SendDlgItemMessageW(hwnd, IDC_COMBO_LCLICK_MODE, CB_SETCURSEL, cur.leftClickMode, 0);
+    SendDlgItemMessageW(hwnd, IDC_COMBO_MCLICK_MODE, CB_SETCURSEL, cur.middleClickMode, 0);
     SendDlgItemMessageW(hwnd, IDC_COMBO_RCLICK_MODE, CB_SETCURSEL, cur.rightClickMode, 0);
+    SendDlgItemMessageW(hwnd, IDC_COMBO_SEG_LABEL,   CB_SETCURSEL, cur.segLabelMode, 0);
     SendDlgItemMessageW(hwnd, IDC_COMBO_SET_THEME,   CB_SETCURSEL, cur.settingsTheme, 0);
     CheckDlgButton(hwnd, IDC_CHK_AUTO_START, cur.autoStart ? BST_CHECKED : BST_UNCHECKED);
 
@@ -3084,6 +3397,28 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
             addCtrl(L"BUTTON", L"开机自启", BS_AUTOCHECKBOX, IDC_CHK_AUTO_START);
 
+            addCtrl(L"STATIC", L"左键:", 0, IDC_LBL_LCLICK);
+            HWND cbLc = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_LCLICK_MODE);
+            SendMessageW(cbLc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"打开目录"));
+            SendMessageW(cbLc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"占比视图"));
+            SendMessageW(cbLc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"复制路径"));
+            SendMessageW(cbLc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"无操作"));
+
+            addCtrl(L"STATIC", L"中键:", 0, IDC_LBL_MCLICK);
+            HWND cbMc = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_MCLICK_MODE);
+            SendMessageW(cbMc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"占比视图"));
+            SendMessageW(cbMc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"复制路径"));
+            SendMessageW(cbMc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"定位位置"));
+            SendMessageW(cbMc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"系统菜单"));
+            SendMessageW(cbMc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"无操作"));
+
+            addCtrl(L"STATIC", L"显示:", 0, IDC_LBL_SEG_LABEL);
+            HWND cbSl = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_SEG_LABEL);
+            SendMessageW(cbSl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"名称+占比"));
+            SendMessageW(cbSl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"名称+大小"));
+            SendMessageW(cbSl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"大小+占比"));
+            SendMessageW(cbSl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"仅名称"));
+
             addCtrl(L"BUTTON", L"选中文件时显示属性", BS_AUTOCHECKBOX, IDC_CHK_FILE_INFO);
             addCtrl(L"BUTTON", L"选中文件夹时显示属性",   BS_AUTOCHECKBOX, IDC_CHK_FOLDER_INFO);
             addCtrl(L"STATIC", L"勾选显示项，拖拽条目调整顺序:", 0, IDC_LBL_PROP_HINT);
@@ -3112,8 +3447,11 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
 
             addCtrl(L"BUTTON", L"保存并应用", BS_DEFPUSHBUTTON, IDC_BTN_SAVE);
+            addCtrl(L"BUTTON", L"预览",       0, IDC_BTN_PREVIEW);
             addCtrl(L"BUTTON", L"恢复默认",   0, IDC_BTN_RESET);
-            addCtrl(L"BUTTON", L"导出诊断日志", 0, IDC_BTN_OPEN_LOGS);
+            addCtrl(L"BUTTON", L"导入配置",   0, IDC_BTN_IMPORT_CFG);
+            addCtrl(L"BUTTON", L"导出配置",   0, IDC_BTN_EXPORT_CFG);
+            addCtrl(L"BUTTON", L"导出日志",   0, IDC_BTN_OPEN_LOGS);
 
             PopulateSettingsControls(hwnd, cur);
             ApplySettingsWindowTheme(hwnd, cur.settingsTheme);
@@ -3124,7 +3462,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
             mmi->ptMinTrackSize.x = 780;
-            mmi->ptMinTrackSize.y = 650;
+            mmi->ptMinTrackSize.y = 682;
             return 0;
         }
 
@@ -3232,7 +3570,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 int editId = IDC_EDIT_ICON_APP + (id - IDC_BTN_BROWSE_APP);
                 std::wstring picked;
                 if (BrowseIconFile(hwnd, picked)) SetDlgItemTextW(hwnd, editId, picked.c_str());
-            } else if (id == IDC_BTN_SAVE) {
+            } else if (id == IDC_BTN_SAVE || id == IDC_BTN_PREVIEW) {
+                bool isPreview = (id == IDC_BTN_PREVIEW);
                 UserSettings s{};
                 auto getText = [&](int cid) -> std::wstring {
                     wchar_t b[512] = {};
@@ -3263,7 +3602,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 s.labelMaxWidth   = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_LABEL_WIDTH, nullptr, FALSE)), 140, 700);
 
                 s.bottomDockMode  = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_BOTTOM_DOCK, CB_GETCURSEL, 0, 0)), 0, 1);
+                s.leftClickMode   = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_LCLICK_MODE, CB_GETCURSEL, 0, 0)), 0, 3);
+                s.middleClickMode = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_MCLICK_MODE, CB_GETCURSEL, 0, 0)), 0, 4);
                 s.rightClickMode  = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_RCLICK_MODE, CB_GETCURSEL, 0, 0)), 0, 2);
+                s.segLabelMode    = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_SEG_LABEL,   CB_GETCURSEL, 0, 0)), 0, 3);
                 s.settingsTheme   = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_SET_THEME, CB_GETCURSEL, 0, 0)), 0, 2);
                 s.autoStart       = (IsDlgButtonChecked(hwnd, IDC_CHK_AUTO_START) == BST_CHECKED);
 
@@ -3303,18 +3645,53 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     std::unique_lock lock(g_app.settingsMutex);
                     g_app.settings = s;
                 }
-                SaveUserSettings(s);
-                ApplyAutoStartTask(s.autoStart);
+                if (!isPreview) {
+                    SaveUserSettings(s);
+                    ApplyAutoStartTask(s.autoStart);
+                }
                 g_app.iconManager.Reload(s);
                 ApplyAppWindowIcons();
                 RefreshTrayIconForState(ComputeCurrentVisualState(s, g_app.uiData), true);
                 ApplyBarOpacity();
                 SyncBarPositionImmediate(g_app.targetExplorer.load(), true);
-                PushDiagEvent(L"用户保存并应用了 v2.0 个性化设置");
+                InvalidateRect(g_app.hwndBar, nullptr, FALSE);
                 if (g_app.wakeBgEvent) SetEvent(g_app.wakeBgEvent);
-
-                MessageBoxW(hwnd, L"设置已保存并生效。", L"FolderSizeBar v2.0", MB_OK | MB_ICONINFORMATION);
-                DestroyWindow(hwnd);
+                if (!isPreview) {
+                    PushDiagEvent(L"用户保存并应用了个性化设置");
+                    MessageBoxW(hwnd, L"设置已保存并生效。", L"FolderSizeBar", MB_OK | MB_ICONINFORMATION);
+                    DestroyWindow(hwnd);
+                }
+            } else if (id == IDC_BTN_EXPORT_CFG) {
+                wchar_t pathBuf[MAX_PATH] = L"FolderSizeBar_preset.ini";
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner   = hwnd;
+                ofn.lpstrFilter = L"配置文件 (*.ini)\0*.ini\0所有文件 (*.*)\0*.*\0";
+                ofn.lpstrFile   = pathBuf;
+                ofn.nMaxFile    = MAX_PATH;
+                ofn.lpstrDefExt = L"ini";
+                ofn.Flags       = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+                if (GetSaveFileNameW(&ofn)) {
+                    UserSettings curCopy{};
+                    { std::shared_lock lock(g_app.settingsMutex); curCopy = g_app.settings; }
+                    SaveUserSettingsTo(curCopy, pathBuf);
+                    MessageBoxW(hwnd, L"配置已导出。", L"FolderSizeBar", MB_OK | MB_ICONINFORMATION);
+                }
+            } else if (id == IDC_BTN_IMPORT_CFG) {
+                wchar_t pathBuf[MAX_PATH] = {};
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner   = hwnd;
+                ofn.lpstrFilter = L"配置文件 (*.ini)\0*.ini\0所有文件 (*.*)\0*.*\0";
+                ofn.lpstrFile   = pathBuf;
+                ofn.nMaxFile    = MAX_PATH;
+                ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                if (GetOpenFileNameW(&ofn)) {
+                    UserSettings loaded = LoadUserSettingsFrom(pathBuf);
+                    PopulateSettingsControls(hwnd, loaded);
+                    ApplySettingsWindowTheme(hwnd, loaded.settingsTheme);
+                    MessageBoxW(hwnd, L"已载入配置，点击“预览”或“保存并应用”生效。", L"FolderSizeBar", MB_OK | MB_ICONINFORMATION);
+                }
             } else if (id == IDC_BTN_RESET) {
                 UserSettings def{};
                 PopulateSettingsControls(hwnd, def);
@@ -3515,14 +3892,45 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_LBUTTONUP: {
             float x = static_cast<float>(LOWORD(lParam));
             float y = static_cast<float>(HIWORD(lParam));
+            POINT pt{};
+            GetCursorPos(&pt);
+            if (g_app.leftLabelRect.Contains(x, y)) {
+                if (g_app.uiData.queryState == 2 && !g_app.uiData.currentPath.empty()) {
+                    RunNonNtfsOnDemandScan(g_app.uiData.currentPath);
+                } else if (g_app.uiData.queryState == 0 && !g_app.uiData.currentPath.empty()) {
+                    ShowSubdirVisualPopup(g_app.uiData.currentPath, pt, 0);
+                }
+                return 0;
+            }
             for (const auto& seg : g_app.segments) {
-                if (seg.rect.Contains(x, y) && seg.isDirectory && !seg.isOthers) {
-                    ShellExecuteW(nullptr, L"open", seg.fullPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                if (seg.rect.Contains(x, y) && !seg.isOthers) {
+                    HandleSegmentLeftClick(hwnd, seg, pt);
                     break;
                 }
             }
             return 0;
         }
+
+        case WM_MBUTTONUP: {
+            float x = static_cast<float>(LOWORD(lParam));
+            float y = static_cast<float>(HIWORD(lParam));
+            POINT pt{};
+            GetCursorPos(&pt);
+            for (const auto& seg : g_app.segments) {
+                if (seg.rect.Contains(x, y) && !seg.isOthers) {
+                    HandleSegmentMiddleClick(hwnd, seg, pt);
+                    break;
+                }
+            }
+            return 0;
+        }
+
+        case WM_HOTKEY:
+            if (wParam == kHotkeyToggleBarId) {
+                g_app.barEnabled.store(!g_app.barEnabled.load());
+                CheckActiveExplorerAndTabOnUiThread();
+            }
+            return 0;
 
         case WM_RBUTTONUP: {
             float x = static_cast<float>(LOWORD(lParam));
@@ -3544,7 +3952,8 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 GetCursorPos(&pt);
                 HMENU menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING | (g_app.barEnabled.load() ? MF_CHECKED : 0),
-                            kMenuToggleBar, L"启用空间条");
+                            kMenuToggleBar, L"启用空间条 (Alt+Shift+S)");
+                AppendMenuW(menu, MF_STRING, kMenuRefreshDrive, L"刷新当前盘索引");
                 AppendMenuW(menu, MF_STRING, kMenuSettings, L"设置...");
                 AppendMenuW(menu, MF_STRING, kMenuExportDiag, L"导出诊断日志");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -3561,6 +3970,10 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (LOWORD(wParam) == kMenuToggleBar) {
                 g_app.barEnabled.store(!g_app.barEnabled.load());
                 CheckActiveExplorerAndTabOnUiThread();
+            } else if (LOWORD(wParam) == kMenuRefreshDrive) {
+                if (!g_app.uiData.currentPath.empty() && g_app.uiData.currentPath.size() >= 2 && g_app.uiData.currentPath[1] == L':') {
+                    g_app.volumes.RefreshDrive(g_app.uiData.currentPath[0]);
+                }
             } else if (LOWORD(wParam) == kMenuSettings) {
                 OpenSettingsWindow();
             } else if (LOWORD(wParam) == kMenuExportDiag) {
@@ -3573,6 +3986,7 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DESTROY:
             SetTabWatchTimerState(false);
+            UnregisterHotKey(hwnd, kHotkeyToggleBarId);
             KillTimer(hwnd, kTimerHeartbeatId);
             if (g_app.hookLocation)   UnhookWinEvent(g_app.hookLocation);
             if (g_app.hookForeground) UnhookWinEvent(g_app.hookForeground);
@@ -3694,6 +4108,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_app.hookForeground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEventProc, 0, 0, hookFlags);
     g_app.hookTabSelect  = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE, nullptr, WinEventProc, 0, 0, hookFlags);
 
+    RegisterHotKey(g_app.hwndBar, kHotkeyToggleBarId, MOD_ALT | MOD_SHIFT, 'S');
     SetTimer(g_app.hwndBar, kTimerHeartbeatId, 750, nullptr);
     CheckActiveExplorerAndTabOnUiThread();
 
