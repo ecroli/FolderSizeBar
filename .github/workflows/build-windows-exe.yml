@@ -4,6 +4,9 @@ on:
   workflow_dispatch:
   push:
     branches: [ main, master ]
+    paths-ignore:
+      - 'dist/**'
+      - 'README.md'
 
 # 同一分支有新提交或重新触发时，自动取消之前未完成的旧构建，避免排队堆积
 concurrency:
@@ -13,12 +16,17 @@ concurrency:
 jobs:
   build-windows:
     runs-on: windows-latest
+    # 赋予写入权限：允许工作流将编译好的 dist/FolderSizeBar.exe 自动提交回仓库并更新 Releases
+    permissions:
+      contents: write
     # 任务级硬超时：防止虚拟机偶发卡死默认挂满 6 小时消耗额度
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
         timeout-minutes: 3
+        with:
+          fetch-depth: 0
 
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
@@ -37,10 +45,43 @@ jobs:
              /link /SUBSYSTEM:WINDOWS /OUT:FolderSizeBar.exe || exit /b 1
           mt.exe -manifest FolderSizeBar.manifest -outputresource:FolderSizeBar.exe;1 || exit /b 1
 
-      - name: Upload Ready-to-Run EXE
+      - name: Upload Ready-to-Run EXE Artifact
         uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
           name: FolderSizeBar-Windows-x64
           path: FolderSizeBar.exe
           if-no-files-found: error
+
+      - name: Commit prebuilt dist/FolderSizeBar.exe for direct ZIP download
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Force FolderSizeBar.exe dist/FolderSizeBar.exe
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f dist/FolderSizeBar.exe
+          $status = git status --porcelain dist/FolderSizeBar.exe
+          if ($status) {
+            git commit -m "chore(release): update prebuilt dist/FolderSizeBar.exe [skip ci]"
+            git push origin HEAD:${{ github.ref_name }}
+          } else {
+            Write-Host "dist/FolderSizeBar.exe is already up to date."
+          }
+
+      - name: Publish or Update Latest GitHub Release
+        shell: pwsh
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "latest"
+          $exists = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag FolderSizeBar.exe --clobber
+          } else {
+            gh release create $tag FolderSizeBar.exe `
+              --title "FolderSizeBar (Latest Windows x64)" `
+              --notes "Auto-built single-file Windows 10/11 x64 executable. Double-click FolderSizeBar.exe to run (run as Administrator for instant NTFS MFT indexing)."
+          }
