@@ -914,13 +914,21 @@ private:
         }
     }
 
-    void QueryUsnJournalState() {
+    bool QueryUsnJournalState() {
+        HANDLE hVolLocal = INVALID_HANDLE_VALUE;
+        {
+            std::lock_guard<std::mutex> lock(handleMutex_);
+            hVolLocal = volumeHandle_;
+        }
+        if (hVolLocal == INVALID_HANDLE_VALUE) return false;
         DWORD bytesReturned = 0;
-        if (DeviceIoControl(volumeHandle_, FSCTL_QUERY_USN_JOURNAL,
+        if (DeviceIoControl(hVolLocal, FSCTL_QUERY_USN_JOURNAL,
                             nullptr, 0, &usnJournalData_, sizeof(usnJournalData_), &bytesReturned, nullptr)) {
             usnAvailable_ = true;
             nextUsn_ = usnJournalData_.NextUsn;
+            return true;
         }
+        return false;
     }
 
     bool QuerySingleFileSizeByFrn(uint64_t fullFrn, uint64_t& outSize) const {
