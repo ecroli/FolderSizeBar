@@ -2187,6 +2187,11 @@ struct AppState {
     std::atomic<bool>     systemSuspended{ false };
     std::atomic<bool>     crashReportWritten{ false };
     std::atomic<bool>     cachedSysDark{ false };
+    std::atomic<DWORD>    uiThreadId{ 0 };
+    std::atomic<int>      uiModalDepth{ 0 };
+    std::atomic<UINT>     uiLastMsg{ 0 };
+    std::atomic<const wchar_t*> uiActivePhase{ L"Idle" };
+    std::atomic<uint64_t> uiPhaseStartMs{ 0 };
     std::atomic<uint64_t> lastUiHeartbeatMs{ 0 };
     std::atomic<uint64_t> lastWakeTickMs{ 0 };
     std::atomic<DWORD>    lastDiagWin32Err{ 0 };
@@ -2245,9 +2250,36 @@ struct AppState {
 
 static AppState g_app;
 
+struct ScopedUiModalGuard {
+    ScopedUiModalGuard() {
+        g_app.uiModalDepth.fetch_add(1, std::memory_order_relaxed);
+        g_app.lastUiHeartbeatMs.store(GetTickCount64(), std::memory_order_relaxed);
+    }
+    ~ScopedUiModalGuard() {
+        g_app.lastUiHeartbeatMs.store(GetTickCount64(), std::memory_order_relaxed);
+        g_app.uiModalDepth.fetch_sub(1, std::memory_order_relaxed);
+    }
+};
+
 struct ScopedSettingsModal {
+    ScopedUiModalGuard uiGuard;
     ScopedSettingsModal()  { g_app.settingsModalOpen = true; }
     ~ScopedSettingsModal() { g_app.settingsModalOpen = false; }
+};
+
+struct ScopedUiPhase {
+    const wchar_t* prevPhase;
+    uint64_t       prevStartMs;
+    explicit ScopedUiPhase(const wchar_t* phase)
+        : prevPhase(g_app.uiActivePhase.load(std::memory_order_relaxed)),
+          prevStartMs(g_app.uiPhaseStartMs.load(std::memory_order_relaxed)) {
+        g_app.uiActivePhase.store(phase, std::memory_order_relaxed);
+        g_app.uiPhaseStartMs.store(GetTickCount64(), std::memory_order_relaxed);
+    }
+    ~ScopedUiPhase() {
+        g_app.uiActivePhase.store(prevPhase, std::memory_order_relaxed);
+        g_app.uiPhaseStartMs.store(prevStartMs, std::memory_order_relaxed);
+    }
 };
 
 
@@ -2356,6 +2388,31 @@ std::wstring DescribeModuleAddress(void* addr) {
     return oss.str();
 }
 
+std::wstring CaptureRemoteThreadRip(DWORD tid) {
+    if (tid == 0 || tid == GetCurrentThreadId()) return L"(同当前线程)";
+    HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, tid);
+    if (!hThread) return L"(OpenThread 失败)";
+    void* ip = nullptr;
+    bool ok = false;
+    if (SuspendThread(hThread) != static_cast<DWORD>(-1)) {
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        if (GetThreadContext(hThread, &ctx)) {
+#if defined(_M_AMD64)
+            ip = reinterpret_cast<void*>(ctx.Rip);
+#elif defined(_M_ARM64)
+            ip = reinterpret_cast<void*>(ctx.Pc);
+#else
+            ip = reinterpret_cast<void*>(ctx.Eip);
+#endif
+            ok = true;
+        }
+        ResumeThread(hThread);
+    }
+    CloseHandle(hThread);
+    return ok ? DescribeModuleAddress(ip) : L"(GetThreadContext 失败)";
+}
+
 std::wstring WriteDiagnosticReport(const wchar_t* kind, DWORD exceptionCode = 0, void* faultAddr = nullptr) {
     std::wstring dir = GetLogsDir();
     std::wstring filePath = dir + L"\\" + kind + L"_" + GetTimestampForFile() + L".txt";
@@ -2401,12 +2458,21 @@ std::wstring WriteDiagnosticReport(const wchar_t* kind, DWORD exceptionCode = 0,
     uint64_t nowDiagMs = GetTickCount64();
     uint64_t lastHbDiag = g_app.lastUiHeartbeatMs.load();
     uint64_t hbLagMs = (lastHbDiag > 0 && nowDiagMs >= lastHbDiag) ? (nowDiagMs - lastHbDiag) : 0;
+    DWORD uiTid = g_app.uiThreadId.load(std::memory_order_relaxed);
+    const wchar_t* uiPhase = g_app.uiActivePhase.load(std::memory_order_relaxed);
+    uint64_t phaseStart = g_app.uiPhaseStartMs.load(std::memory_order_relaxed);
+    uint64_t phaseElapsed = (phaseStart > 0 && nowDiagMs >= phaseStart) ? (nowDiagMs - phaseStart) : 0;
+    UINT lastUiMsg = g_app.uiLastMsg.load(std::memory_order_relaxed);
+    int modalDepth = g_app.uiModalDepth.load(std::memory_order_relaxed);
 
     oss << L"[运行状态与诊断代码]\r\n"
         << L"视觉/托盘状态码:     " << VisualStateToCodeName(g_app.currentVisual) << L"\r\n"
         << L"异常标志 hasError:   " << (g_app.hasRecentError.load() ? L"1 (ACTIVE_ERROR)" : L"0 (NORMAL)")
         << L" | 最近 Win32 错误码: " << g_app.lastDiagWin32Err.load() << L"\r\n"
-        << L"UI 心跳延迟(ms):     " << hbLagMs << L" ms\r\n"
+        << L"UI 心跳延迟(ms):     " << hbLagMs << L" ms | 模态嵌套深度: " << modalDepth << L"\r\n"
+        << L"UI 线程与卡顿阶段:   TID=" << uiTid
+        << L" | Phase=" << (uiPhase ? uiPhase : L"Unknown")
+        << L" (" << phaseElapsed << L" ms) | LastMsg=0x" << std::hex << lastUiMsg << std::dec << L"\r\n"
         << L"空间条状态:          enabled=" << (g_app.barEnabled.load() ? 1 : 0)
         << L", visible=" << (g_app.barVisible ? 1 : 0)
         << L", settingsOpen=" << ((g_app.hwndSettings && IsWindow(g_app.hwndSettings) && IsWindowVisible(g_app.hwndSettings)) ? 1 : 0)
@@ -2420,6 +2486,10 @@ std::wstring WriteDiagnosticReport(const wchar_t* kind, DWORD exceptionCode = 0,
         << L"当前选中项路径:      " << (curSel.empty() ? L"(无)" : curSel) << L"\r\n"
         << L"查询状态码:          " << curState << L" | 目录统计大小: " << FormatBytes(curTotal) << L"\r\n\r\n";
 
+    if (uiTid != 0 && uiTid != GetCurrentThreadId()) {
+        oss << L"[目标 UI 线程卡顿现场 (Live UI Thread Snapshot)]\r\n"
+            << L"  UI TID=" << uiTid << L" | 当前指令地址(RIP): " << CaptureRemoteThreadRip(uiTid) << L"\r\n\r\n";
+    }
     oss << L"[当前线程调用栈 (Stack Backtrace)]\r\n";
     void* frames[24] = {};
     USHORT captured = CaptureStackBackTrace(0, 24, frames, nullptr);
@@ -2594,8 +2664,10 @@ void WatchdogLoop() {
         if (!g_app.running.load()) break;
 
         uint64_t nowMs = GetTickCount64();
-        // 检测笔记本合盖休眠/现代待机 (S0ix) 唤醒造成的时钟大跳变，重置心跳避免误报红灯
-        if (g_app.systemSuspended.load() || (nowMs > prevLoopMs && (nowMs - prevLoopMs) > 4000)) {
+        // 检测休眠/现代待机时钟跳变，或 UI 正处于右键菜单/系统对话框等合法模态循环中，重置心跳避免误报红灯
+        if (g_app.systemSuspended.load() ||
+            g_app.uiModalDepth.load(std::memory_order_relaxed) > 0 ||
+            (nowMs > prevLoopMs && (nowMs - prevLoopMs) > 4000)) {
             g_app.lastUiHeartbeatMs.store(nowMs);
             prevLoopMs = nowMs;
             continue;
@@ -2606,8 +2678,8 @@ void WatchdogLoop() {
         if (lastHb > 0 && nowMs > lastHb && (nowMs - lastHb) >= 5000) {
             if (!reportedCurrentHang) {
                 g_app.hasRecentError.store(true);
-                PushDiagCode(L"WATCHDOG_STALL", static_cast<int>(nowMs - lastHb), L"UI heartbeat stalled >= 3000ms");
-                WriteDiagnosticReport(L"HangReport_3s");
+                PushDiagCode(L"WATCHDOG_STALL", static_cast<int>(nowMs - lastHb), L"UI heartbeat stalled >= 5000ms");
+                WriteDiagnosticReport(L"HangReport_5s");
                 if (g_app.hwndBar && IsWindow(g_app.hwndBar)) {
                     PostMessageW(g_app.hwndBar, WM_APP_STATE_SYNC, 0, 0);
                 }
@@ -3198,7 +3270,18 @@ std::wstring GetParentDirectoryPath(const std::wstring& path) {
     return p.substr(0, pos);
 }
 
+void LaunchShellOpenAsync(const std::wstring& target, const std::wstring& params = L"") {
+    if (target.empty()) return;
+    std::thread([target, params]() {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        ShellExecuteW(nullptr, L"open", target.c_str(),
+                      params.empty() ? nullptr : params.c_str(), nullptr, SW_SHOWNORMAL);
+        CoUninitialize();
+    }).detach();
+}
+
 void ReloadSubdirPopupData(const std::wstring& dirPath, int viewMode) {
+    ScopedUiPhase uiPhase(L"ReloadSubdirPopupData");
     auto& pop = g_app.subdirPopup;
     pop.dirPath  = dirPath;
     pop.viewMode = std::clamp(viewMode, 0, 3);
@@ -3492,7 +3575,7 @@ LRESULT CALLBACK SubdirPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     if (!target.empty() && target.back() != L'\\') target.push_back(L'\\');
                     target += entry.name;
                     std::wstring arg = L"/select,\"" + target + L"\"";
-                    ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+                    LaunchShellOpenAsync(L"explorer.exe", arg);
                     DestroyWindow(hwnd);
                 }
             }
@@ -3629,6 +3712,8 @@ struct ScopedMenuMiddleClickHook {
 };
 
 void ShowNativeShellContextMenu(HWND owner, const std::wstring& fullPath, POINT screenPt) {
+    ScopedUiPhase uiPhase(L"ShowNativeShellContextMenu");
+    ScopedUiModalGuard modalGuard;
     PIDLIST_ABSOLUTE pidlFull = nullptr;
     if (FAILED(SHParseDisplayName(fullPath.c_str(), nullptr, &pidlFull, 0, nullptr)) || !pidlFull) return;
 
@@ -3729,6 +3814,7 @@ void RunNonNtfsOnDemandScan(const std::wstring& dirPath) {
 }
 
 void ShowSegmentQuickMenu(HWND hwnd, const BarSegment& seg, POINT screenPt) {
+    ScopedUiPhase uiPhase(L"ShowSegmentQuickMenu");
     HMENU menu = CreatePopupMenu();
     if (seg.isDirectory) {
         AppendMenuW(menu, MF_STRING, kSegMenuVisualChart, TrCur(UiStr::MenuViewRatio));
@@ -3746,6 +3832,7 @@ void ShowSegmentQuickMenu(HWND hwnd, const BarSegment& seg, POINT screenPt) {
     bool midCaptured = false;
     POINT midPt{};
     {
+        ScopedUiModalGuard modalGuard;
         ScopedMenuMiddleClickHook mHook(hwnd);
         SetForegroundWindow(hwnd);
         cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, screenPt.x, screenPt.y, 0, hwnd, nullptr);
@@ -3764,10 +3851,10 @@ void ShowSegmentQuickMenu(HWND hwnd, const BarSegment& seg, POINT screenPt) {
     if (cmd == kSegMenuVisualChart && seg.isDirectory) {
         ShowSubdirVisualPopup(seg.fullPath, screenPt, 0);
     } else if (cmd == kSegMenuOpen) {
-        ShellExecuteW(nullptr, L"open", seg.fullPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        LaunchShellOpenAsync(seg.fullPath);
     } else if (cmd == kSegMenuLocate) {
         std::wstring arg = L"/select,\"" + seg.fullPath + L"\"";
-        ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+        LaunchShellOpenAsync(L"explorer.exe", arg);
     } else if (cmd == kSegMenuCopyPath) {
         CopyTextToClipboard(hwnd, seg.fullPath);
     } else if (cmd == kSegMenuProps) {
@@ -3789,7 +3876,7 @@ void ExecuteSegmentAction(HWND hwnd, const BarSegment& seg, POINT screenPt, int 
     if (seg.isOthers || seg.fullPath.empty()) return;
     switch (action) {
         case 0:
-            ShellExecuteW(nullptr, L"open", seg.fullPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            LaunchShellOpenAsync(seg.fullPath);
             break;
         case 1:
             if (seg.isDirectory) ShowSubdirVisualPopup(seg.fullPath, screenPt, 0);
@@ -3806,7 +3893,7 @@ void ExecuteSegmentAction(HWND hwnd, const BarSegment& seg, POINT screenPt, int 
             break;
         case 5: {
             std::wstring arg = L"/select,\"" + seg.fullPath + L"\"";
-            ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+            LaunchShellOpenAsync(L"explorer.exe", arg);
             break;
         }
         default:
@@ -4015,6 +4102,7 @@ HWND FindAnyVisibleExplorerWindow(bool requireUnoccluded = false) {
 }
 
 void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
+    ScopedUiPhase uiPhase(L"SyncBarPositionImmediate");
     bool settingsOpen = (g_app.hwndSettings && IsWindow(g_app.hwndSettings) && IsWindowVisible(g_app.hwndSettings) && !IsIconic(g_app.hwndSettings));
     bool settingsInFg = settingsOpen && IsOwnAppWindowOrOwnedDialog(GetForegroundWindow());
     if (!g_app.hwndBar || (!g_app.barEnabled.load() && !settingsInFg)) { HideBarImmediate(); return; }
@@ -4160,6 +4248,7 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
 }
 
 void CheckActiveExplorerAndTabOnUiThread() {
+    ScopedUiPhase uiPhase(L"CheckActiveExplorerAndTab");
     bool settingsActive = (g_app.hwndSettings && IsWindow(g_app.hwndSettings) &&
                            IsWindowVisible(g_app.hwndSettings) && !IsIconic(g_app.hwndSettings));
     HWND fg = GetForegroundWindow();
@@ -4523,6 +4612,7 @@ void UpdateNativeTooltip(const std::wstring& text) {
 // 空间条主绘制（复用离屏缓冲 + 复用字体缓存 + Fluent UI 美学）
 // ----------------------------------------------------------------------------
 void PaintBar(HWND hwnd) {
+    ScopedUiPhase uiPhase(L"PaintBar");
     PAINTSTRUCT ps{};
     HDC hdc = BeginPaint(hwnd, &ps);
     RECT rc{};
@@ -5720,6 +5810,16 @@ void UpdateSettingsUiFontForDpi(HWND hwnd) {
 
 LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_ENTERSIZEMOVE:
+            g_app.uiModalDepth.fetch_add(1, std::memory_order_relaxed);
+            g_app.lastUiHeartbeatMs.store(GetTickCount64(), std::memory_order_relaxed);
+            return 0;
+        case WM_EXITSIZEMOVE:
+            g_app.lastUiHeartbeatMs.store(GetTickCount64(), std::memory_order_relaxed);
+            if (g_app.uiModalDepth.load(std::memory_order_relaxed) > 0) {
+                g_app.uiModalDepth.fetch_sub(1, std::memory_order_relaxed);
+            }
+            return 0;
         case WM_CREATE: {
             float sc = GetDpiScale(hwnd);
             g_app.settingsUiFont = CreateFontW(-ScalePx(11, sc), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -6342,8 +6442,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 }
             } else if (id == IDC_BTN_OPEN_LOGS) {
                 WriteDiagnosticReport(L"ManualDiag");
-                std::wstring dir = GetLogsDir();
-                ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                LaunchShellOpenAsync(GetLogsDir());
             } else if (!g_app.populatingSettings &&
                        (code == CBN_SELCHANGE || code == CBN_EDITCHANGE || code == BN_CLICKED || code == EN_CHANGE)) {
                 if (id == IDC_COMBO_BAR_STYLE || id == IDC_COMBO_THEME || id == IDC_COMBO_BG_MODE ||
@@ -6881,6 +6980,7 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 bool midCaptured = false;
                 POINT midPt{};
                 {
+                    ScopedUiModalGuard modalGuard;
                     ScopedMenuMiddleClickHook mHook(hwnd);
                     SetForegroundWindow(hwnd);
                     lcmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
@@ -6920,8 +7020,11 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 AppendMenuW(menu, MF_STRING, kMenuExportDiag, TrCur(UiStr::MenuExportDiag));
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(menu, MF_STRING, kMenuExit, TrCur(UiStr::MenuExit));
-                SetForegroundWindow(hwnd);
-                TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
+                {
+                    ScopedUiModalGuard modalGuard;
+                    SetForegroundWindow(hwnd);
+                    TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
+                }
                 PostMessageW(hwnd, WM_NULL, 0, 0);
                 DestroyMenu(menu);
             } else if (lParam == WM_LBUTTONDBLCLK) {
@@ -6960,7 +7063,7 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 OpenSettingsWindow();
             } else if (LOWORD(wParam) == kMenuExportDiag) {
                 WriteDiagnosticReport(L"ManualDiag");
-                ShellExecuteW(nullptr, L"open", GetLogsDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                LaunchShellOpenAsync(GetLogsDir());
             } else if (LOWORD(wParam) == kMenuExit) {
                 DestroyWindow(hwnd);
             }
@@ -6999,6 +7102,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     EnablePerMonitorDpiV2();
     g_app.startTickMs = GetTickCount64();
+    g_app.uiThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
 
     // 2. 预留 32KB 异常保护栈 + 注册双层崩溃捕获
     ULONG stackGuarantee = 32768;
@@ -7104,6 +7208,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        g_app.lastUiHeartbeatMs.store(GetTickCount64(), std::memory_order_relaxed);
+        g_app.uiLastMsg.store(msg.message, std::memory_order_relaxed);
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
