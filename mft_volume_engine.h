@@ -32,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
@@ -337,7 +338,18 @@ public:
 
         BuildHierarchyAndAggregate();
 
-        // 释放多余容量，降低常驻内存
+        // 裁剪尾部未使用的空 MFT 槽位并释放多余容量，显著降低笔记本等小内存设备常驻占用
+        size_t lastUsed = kNtfsRootDirIndex + 1;
+        for (size_t i = nodes_.size(); i > lastUsed; --i) {
+            if (nodes_[i - 1].InUse()) {
+                lastUsed = i;
+                break;
+            }
+        }
+        if (lastUsed < nodes_.size()) {
+            nodes_.resize(lastUsed);
+        }
+        nodes_.shrink_to_fit();
         namePool_.shrink_to_fit();
         ready_.store(true, std::memory_order_release);
         return true;
@@ -428,8 +440,9 @@ public:
         top.reserve(maxResults + 1);
         uint64_t minKept = 0;
 
-        std::vector<uint8_t> visited(nodes_.size(), 0);
-        visited[dirIdx] = 1;
+        std::unordered_set<uint32_t> visitedDirs;
+        visitedDirs.reserve(256);
+        visitedDirs.insert(dirIdx);
         int guard = 0;
 
         while (!stack.empty() && guard++ < 800000) {
@@ -440,11 +453,10 @@ public:
 
             for (uint32_t c = node.firstChild; c != kInvalidNode && c < nodes_.size(); c = nodes_[c].nextSibling) {
                 const auto& ch = nodes_[c];
-                if (!ch.InUse() || visited[c]) continue;
-                visited[c] = 1;
+                if (!ch.InUse()) continue;
 
                 if (ch.IsDirectory()) {
-                    if (!ch.IsReparse()) {
+                    if (!ch.IsReparse() && visitedDirs.insert(c).second) {
                         std::wstring subName = GetNodeNameLocked(ch);
                         std::wstring nextPrefix = cur.relPrefix.empty() ? subName : (cur.relPrefix + L"\\" + subName);
                         stack.push_back({ c, std::move(nextPrefix) });
@@ -525,8 +537,9 @@ public:
         std::vector<uint32_t> stack;
         stack.reserve(256);
         stack.push_back(dirIdx);
-        std::vector<uint8_t> visited(nodes_.size(), 0);
-        visited[dirIdx] = 1;
+        std::unordered_set<uint32_t> visitedDirs;
+        visitedDirs.reserve(256);
+        visitedDirs.insert(dirIdx);
         int guard = 0;
 
         while (!stack.empty() && guard++ < 800000) {
@@ -537,10 +550,9 @@ public:
 
             for (uint32_t c = node.firstChild; c != kInvalidNode && c < nodes_.size(); c = nodes_[c].nextSibling) {
                 const auto& ch = nodes_[c];
-                if (!ch.InUse() || visited[c]) continue;
-                visited[c] = 1;
+                if (!ch.InUse()) continue;
                 if (ch.IsDirectory()) {
-                    if (!ch.IsReparse()) stack.push_back(c);
+                    if (!ch.IsReparse() && visitedDirs.insert(c).second) stack.push_back(c);
                 } else if (ch.totalSize > 0) {
                     std::wstring name = GetNodeNameLocked(ch);
                     size_t dot = name.find_last_of(L'.');
@@ -585,9 +597,14 @@ private:
         for (size_t i = 0; i < wlen; ++i) {
             if (wstr[i] >= 0x80) { allAscii = false; break; }
         }
-        size_t startOff = namePool_.size();
         if (allAscii) {
             size_t clamped = std::min<size_t>(wlen, 65535);
+            if (node.nameLen >= static_cast<uint16_t>(clamped) && static_cast<size_t>(node.nameOffset) + clamped <= namePool_.size()) {
+                for (size_t i = 0; i < clamped; ++i) namePool_[node.nameOffset + i] = static_cast<char>(wstr[i]);
+                node.nameLen = static_cast<uint16_t>(clamped);
+                return;
+            }
+            size_t startOff = namePool_.size();
             namePool_.resize(startOff + clamped);
             for (size_t i = 0; i < clamped; ++i) {
                 namePool_[startOff + i] = static_cast<char>(wstr[i]);
@@ -598,6 +615,12 @@ private:
         }
         int utf8Len = WideCharToMultiByte(CP_UTF8, 0, wstr, static_cast<int>(wlen), nullptr, 0, nullptr, nullptr);
         if (utf8Len <= 0 || utf8Len > 65535) return;
+        if (node.nameLen >= static_cast<uint16_t>(utf8Len) && static_cast<size_t>(node.nameOffset) + static_cast<size_t>(utf8Len) <= namePool_.size()) {
+            WideCharToMultiByte(CP_UTF8, 0, wstr, static_cast<int>(wlen), namePool_.data() + node.nameOffset, utf8Len, nullptr, nullptr);
+            node.nameLen = static_cast<uint16_t>(utf8Len);
+            return;
+        }
+        size_t startOff = namePool_.size();
         namePool_.resize(startOff + static_cast<size_t>(utf8Len));
         WideCharToMultiByte(CP_UTF8, 0, wstr, static_cast<int>(wlen), namePool_.data() + startOff, utf8Len, nullptr, nullptr);
         node.nameOffset = static_cast<uint32_t>(startOff);
@@ -734,7 +757,7 @@ private:
         nodes_.clear();
         nodes_.resize(static_cast<size_t>(totalRecords) + 1024);
         namePool_.clear();
-        namePool_.reserve(static_cast<size_t>(totalRecords) * 18);
+        namePool_.reserve(static_cast<size_t>(totalRecords) * 10);
 
         // 2 MB 顺序读缓冲（平衡磁盘吞吐与峰值内存）
         constexpr uint64_t kChunkBytes = 2ULL * 1024 * 1024;
@@ -1081,6 +1104,15 @@ private:
                         continue;
                     }
                 } else {
+                    if (err == ERROR_JOURNAL_ENTRY_DELETED) {
+                        // 笔记本休眠/现代待机唤醒后 USN 日志回卷，自动重同步至最新 StartUsn 避免死循环重试
+                        if (QueryUsnJournalState()) {
+                            readData.StartUsn     = nextUsn_;
+                            readData.UsnJournalID = usnJournalData_.UsnJournalID;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                        continue;
+                    }
                     if (err == ERROR_OPERATION_ABORTED || err == ERROR_INVALID_HANDLE ||
                         err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_ACCESS_DENIED ||
                         err == ERROR_NOT_READY || err == ERROR_JOURNAL_DELETE_IN_PROGRESS) {

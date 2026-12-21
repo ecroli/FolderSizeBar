@@ -1524,6 +1524,10 @@ public:
         notifyHwnd_.store(hwnd, std::memory_order_release);
     }
 
+    static void TrimProcessWorkingSet() {
+        SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    }
+
     void StartAll() {
         stopRequested_.store(false);
         std::vector<std::shared_ptr<fsbar::engine::NtfsVolumeEngine>> toScan;
@@ -1557,6 +1561,10 @@ public:
                     eng->StartUsnWatcher();
                     RegisterVolumeNotify(eng->DriveLetter(), eng->GetNotifyHandle());
                 }
+            }
+            if (!stopRequested_.load()) {
+                // 全卷初始扫描完成后主动归还峰值临时工作集给操作系统，大幅降低笔记本任务管理器内存占用
+                TrimProcessWorkingSet();
             }
         });
     }
@@ -1806,6 +1814,9 @@ private:
             }
             activeScanLetter_.store(0);
             extScanBusy_.store(false);
+            if (!stopRequested_.load()) {
+                TrimProcessWorkingSet();
+            }
 
             HWND hNotify = notifyHwnd_.load(std::memory_order_acquire);
             if (hNotify && IsWindow(hNotify)) {
@@ -2173,6 +2184,7 @@ struct AppState {
     std::atomic<bool>     barEnabled{ true };
     std::atomic<bool>     running{ false };
     std::atomic<bool>     hasRecentError{ false };
+    std::atomic<bool>     systemSuspended{ false };
     std::atomic<bool>     crashReportWritten{ false };
     std::atomic<bool>     cachedSysDark{ false };
     std::atomic<uint64_t> lastUiHeartbeatMs{ 0 };
@@ -2576,13 +2588,22 @@ void SpawnCrashMonitorGuardian() {
 void WatchdogLoop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     bool reportedCurrentHang = false;
+    uint64_t prevLoopMs = GetTickCount64();
     while (g_app.running.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(750));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
         if (!g_app.running.load()) break;
 
         uint64_t nowMs = GetTickCount64();
+        // 检测笔记本合盖休眠/现代待机 (S0ix) 唤醒造成的时钟大跳变，重置心跳避免误报红灯
+        if (g_app.systemSuspended.load() || (nowMs > prevLoopMs && (nowMs - prevLoopMs) > 4000)) {
+            g_app.lastUiHeartbeatMs.store(nowMs);
+            prevLoopMs = nowMs;
+            continue;
+        }
+        prevLoopMs = nowMs;
+
         uint64_t lastHb = g_app.lastUiHeartbeatMs.load();
-        if (lastHb > 0 && nowMs > lastHb && (nowMs - lastHb) >= 3000) {
+        if (lastHb > 0 && nowMs > lastHb && (nowMs - lastHb) >= 5000) {
             if (!reportedCurrentHang) {
                 g_app.hasRecentError.store(true);
                 PushDiagCode(L"WATCHDOG_STALL", static_cast<int>(nowMs - lastHb), L"UI heartbeat stalled >= 3000ms");
@@ -2950,6 +2971,12 @@ public:
         visible_ = false;
         lastKey_.clear();
         if (hwnd_ && IsWindow(hwnd_)) ShowWindow(hwnd_, SW_HIDE);
+    }
+
+    void Destroy() {
+        Hide();
+        if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
     }
 
     bool IsVisible() const { return visible_; }
@@ -3822,6 +3849,7 @@ void HideBarImmediate() {
         ShowWindow(g_app.hwndBar, SW_HIDE);
         g_app.barVisible = false;
     }
+    g_app.barBackBuffer.Release();
     SetTabWatchTimerState(false);
     SyncVisualStateAndTrayIcon();
 }
@@ -4294,6 +4322,15 @@ void BackgroundDataLoop() {
             wantFolder = g_app.settings.showSelectedFolderInfo;
         }
 
+        if (pShellWindows) {
+            long probeCnt = 0;
+            HRESULT hrProbe = pShellWindows->get_Count(&probeCnt);
+            if (hrProbe == RPC_E_DISCONNECTED || hrProbe == HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE) || hrProbe == CO_E_OBJNOTCONNECTED) {
+                pShellWindows->Release();
+                pShellWindows = nullptr;
+                PushDiagCode(L"COM_RECONNECT", static_cast<int>(hrProbe), L"Explorer restarted; reconnecting IShellWindows");
+            }
+        }
         if (!pShellWindows) {
             CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pShellWindows));
         }
@@ -6540,6 +6577,19 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_APMSUSPEND) {
+                g_app.systemSuspended.store(true);
+                g_app.barBackBuffer.Release();
+                PushDiagCode(L"PWR_SUSPEND", 0, L"System entering sleep/standby");
+            } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                g_app.systemSuspended.store(false);
+                g_app.lastUiHeartbeatMs.store(GetTickCount64());
+                PushDiagCode(L"PWR_RESUME", static_cast<int>(wParam), L"System resumed; heartbeat & bar refreshed");
+                CheckActiveExplorerAndTabOnUiThread();
+            }
+            return TRUE;
+
         case WM_DEVICECHANGE: {
             if (wParam == DBT_DEVICEQUERYREMOVE || wParam == DBT_DEVICEREMOVEPENDING ||
                 wParam == DBT_DEVICEREMOVECOMPLETE || wParam == DBT_DEVICEARRIVAL) {
@@ -6923,6 +6973,7 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (g_app.hookLocation)   UnhookWinEvent(g_app.hookLocation);
             if (g_app.hookForeground) UnhookWinEvent(g_app.hookForeground);
             if (g_app.hookTabSelect)  UnhookWinEvent(g_app.hookTabSelect);
+            g_guideBubble.Destroy();
             if (g_app.subdirPopup.hwnd && IsWindow(g_app.subdirPopup.hwnd)) DestroyWindow(g_app.subdirPopup.hwnd);
             Shell_NotifyIconW(NIM_DELETE, &g_app.nid);
             PostQuitMessage(0);
@@ -7048,7 +7099,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_app.hookTabSelect  = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE, nullptr, WinEventProc, 0, 0, hookFlags);
 
     RegisterHotKey(g_app.hwndBar, kHotkeyToggleBarId, MOD_ALT | MOD_SHIFT, 'S');
-    SetTimer(g_app.hwndBar, kTimerHeartbeatId, 750, nullptr);
+    SetTimer(g_app.hwndBar, kTimerHeartbeatId, 1500, nullptr);
     CheckActiveExplorerAndTabOnUiThread();
 
     MSG msg{};
