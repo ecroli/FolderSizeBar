@@ -213,6 +213,12 @@ constexpr int  IDC_COMBO_EXT_REFRESH = 3073;
 constexpr int  IDC_EDIT_EXT_DELAY    = 3074;
 constexpr int  IDC_LBL_EXT_REFRESH   = 3246;
 constexpr int  IDC_LBL_EXT_DELAY     = 3247;
+constexpr int  IDC_EDIT_GUIDE_SCALE  = 3075;
+constexpr int  IDC_COMBO_QMENU_SIZE  = 3076;
+constexpr int  IDC_EDIT_QMENU_SCALE  = 3077;
+constexpr int  IDC_LBL_QMENU_SIZE    = 3248;
+constexpr int  IDC_LBL_GUIDE_PCT     = 3249;
+constexpr int  IDC_LBL_QMENU_PCT     = 3250;
 constexpr UINT_PTR kTimerGuideBarId      = 5;
 constexpr UINT_PTR kTimerHideGraceId     = 6;
 constexpr UINT_PTR kTimerSettingsGuideId = 101;
@@ -279,6 +285,7 @@ enum class UiStr : int {
     LblGuideSize, GuideSizeCompact, GuideSizeStd, GuideSizeLarge,
     LblExtRefresh, ExtModeAuto, ExtModeDelay, ExtModeManual, ExtModeDisabled, LblExtDelay,
     BarExtManual, BarExtDelay, BarExtDelayTail, BarExtDisabled, MsgAutoStartFail,
+    LblQuickMenuSize, MenuSizeXL,
     Count
 };
 
@@ -534,6 +541,8 @@ static const wchar_t* kUiTable[][kUiLangCount] = {
     { L"s (Click now)", L" 秒（点击立即扫描）", L" 秒（點擊立即掃描）", L"秒（クリックで即時）", L"초 (클릭 시 즉시)", L"s (Clic ahora)" },
     { L"External/Server scan disabled", L"已禁用外部/网络盘自动扫描", L"已停用外部/網路碟自動掃描", L"外部/サーバーのスキャン無効", L"외부/서버 스캔 비활성화됨", L"Escaneo ext./servidor desactivado" },
     { L"Failed to register Windows Task Scheduler auto-start. Please run as Administrator.", L"注册 Windows 计划任务开机自启失败，请确认以管理员身份运行。", L"註冊 Windows 工作排程開機自啟失敗，請確認以系統管理員身分執行。", L"Windows タスクスケジューラへの自動起動登録に失敗しました。管理者権限で実行してください。", L"Windows 작업 스케줄러 자동 실행 등록에 실패했습니다. 관리자 권한으로 실행해 주세요.", L"Error al registrar el inicio automático en el Programador de tareas. Ejecute como administrador." },
+    { L"Quick Menu:", L"快捷菜单大小:", L"快捷選單大小:", L"クイックメニュー:", L"빠른 메뉴 크기:", L"Menú rápido:" },
+    { L"Extra Large", L"超大清晰", L"超大清晰", L"特大", L"매우 크게", L"Muy grande" },
 };
 static_assert(std::size(kUiTable) == static_cast<size_t>(UiStr::Count), "UiStr / kUiTable mismatch");
 
@@ -671,6 +680,8 @@ struct UserSettings {
     bool         showGuideBubbles       = true;
     int          guideBubbleStyle       = 0;    // 0=磨砂半透明, 1=实色卡片, 2=炫彩高亮, 3=极简胶囊
     int          guideBubbleSize        = 1;    // 0=紧凑小号, 1=标准中号, 2=宽大清晰
+    int          guideBubbleScale       = 100;  // 50..200 (%) 自定义悬停功能引导泡泡大小
+    int          quickMenuScale         = 100;  // 70..200 (%) 自定义右键快捷菜单大小
     int          externalRefreshMode    = 1;    // 0=自动刷新, 1=延迟刷新, 2=手动点击刷新, 3=禁用外部扫描
     int          externalRefreshDelaySec= 3;    // 延迟刷新等待秒数 (1..60)
 
@@ -918,6 +929,9 @@ UserSettings LoadUserSettingsFrom(const std::wstring& ini) {
     s.showGuideBubbles= GetPrivateProfileIntW(L"General", L"ShowGuideBubbles", 1, ini.c_str()) != 0;
     s.guideBubbleStyle= std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"GuideBubbleStyle", 0, ini.c_str())), 0, 3);
     s.guideBubbleSize        = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"GuideBubbleSize", 1, ini.c_str())), 0, 2);
+    int defBubblePct = (s.guideBubbleSize == 0) ? 80 : ((s.guideBubbleSize == 2) ? 125 : 100);
+    s.guideBubbleScale       = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"GuideBubbleScale", defBubblePct, ini.c_str())), 50, 200);
+    s.quickMenuScale         = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"QuickMenuScale", 100, ini.c_str())), 70, 200);
     s.externalRefreshMode    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"ExternalRefreshMode", 1, ini.c_str())), 0, 3);
     s.externalRefreshDelaySec= std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"ExternalRefreshDelaySec", 3, ini.c_str())), 1, 60);
     s.leftClickMode     = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"LeftClickModeV2", 0, ini.c_str())), 0, 6);
@@ -985,6 +999,8 @@ void SaveUserSettingsTo(const UserSettings& s, const std::wstring& ini) {
     WritePrivateProfileStringW(L"General", L"ShowGuideBubbles", s.showGuideBubbles ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"General", L"GuideBubbleStyle", std::to_wstring(s.guideBubbleStyle).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"GuideBubbleSize", std::to_wstring(s.guideBubbleSize).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"General", L"GuideBubbleScale", std::to_wstring(s.guideBubbleScale).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"General", L"QuickMenuScale", std::to_wstring(s.quickMenuScale).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"ExternalRefreshMode", std::to_wstring(s.externalRefreshMode).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"ExternalRefreshDelaySec", std::to_wstring(s.externalRefreshDelaySec).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"LeftClickModeV2", std::to_wstring(s.leftClickMode).c_str(), ini.c_str());
@@ -2251,6 +2267,12 @@ struct AppState {
     bool                  barVisible      = false;
     bool                  tabTimerActive  = false;
     AppVisualState        currentVisual   = AppVisualState::Idle;
+    struct QuickMenuEntry {
+        UINT         id    = 0;
+        std::wstring text;
+        bool         isSep = false;
+    };
+    std::vector<QuickMenuEntry> activeQuickMenu;
     std::vector<BarSegment> segments;
     Gdiplus::RectF        leftLabelRect{};
     std::wstring          leftFullTooltip;
@@ -2288,11 +2310,15 @@ static AppState g_app;
 
 struct ScopedUiModalGuard {
     ScopedUiModalGuard() {
+        uint64_t nowMs = GetTickCount64();
         g_app.uiModalDepth.fetch_add(1, std::memory_order_relaxed);
-        g_app.lastUiHeartbeatMs.store(GetTickCount64(), std::memory_order_relaxed);
+        g_app.lastUiHeartbeatMs.store(nowMs, std::memory_order_relaxed);
+        g_app.keepBarAliveUntilMs = std::max(g_app.keepBarAliveUntilMs, nowMs + 1200);
     }
     ~ScopedUiModalGuard() {
-        g_app.lastUiHeartbeatMs.store(GetTickCount64(), std::memory_order_relaxed);
+        uint64_t nowMs = GetTickCount64();
+        g_app.lastUiHeartbeatMs.store(nowMs, std::memory_order_relaxed);
+        g_app.keepBarAliveUntilMs = std::max(g_app.keepBarAliveUntilMs, nowMs + 1200);
         g_app.uiModalDepth.fetch_sub(1, std::memory_order_relaxed);
     }
 };
@@ -2976,7 +3002,7 @@ void WatchdogLoop() {
 AppVisualState ComputeCurrentVisualState(const UserSettings& cfg, const DirDataSnapshot& data) {
     if (g_app.hasRecentError.load()) return AppVisualState::Error;
     if (g_app.volumes.IsAnyScanInProgress()) return AppVisualState::Scanning;
-    if (!g_app.barEnabled.load() || !g_app.barVisible) return AppVisualState::Idle;
+    if (!g_app.barEnabled.load() || !g_app.barVisible || !g_app.hwndBar || !IsWindowVisible(g_app.hwndBar)) return AppVisualState::Idle;
     if (data.selectedItem.valid) {
         if ((!data.selectedItem.isDirectory && cfg.showSelectedFileInfo) ||
             (data.selectedItem.isDirectory && cfg.showSelectedFolderInfo)) {
@@ -3336,25 +3362,19 @@ public:
         EnsureCreated(hInst);
         if (!hwnd_) return;
 
-        int bubbleStyle = 0, bubbleSize = 1;
+        int bubbleStyle = 0, bubbleScalePct = 100;
         {
             std::shared_lock lock(g_app.settingsMutex);
-            bubbleStyle = std::clamp(g_app.settings.guideBubbleStyle, 0, 3);
-            bubbleSize  = std::clamp(g_app.settings.guideBubbleSize,  0, 2);
+            bubbleStyle    = std::clamp(g_app.settings.guideBubbleStyle, 0, 3);
+            bubbleScalePct = std::clamp(g_app.settings.guideBubbleScale, 50, 200);
         }
 
         dpiScale = std::clamp(dpiScale, 1.0f, 3.0f);
-        auto S = [&](float v) { return v * dpiScale; };
+        float userScale = static_cast<float>(bubbleScalePct) / 100.0f;
+        auto S = [&](float v) { return v * dpiScale * userScale; };
 
         float padXBase = 14.0f, padYBase = 11.0f, maxTextBase = 290.0f, minWBase = 160.0f;
         float titlePt = 9.8f, bodyPt = 8.8f, gapTBBase = 4.0f;
-        if (bubbleSize == 0) {
-            padXBase = 10.0f; padYBase = 8.0f; maxTextBase = 225.0f; minWBase = 128.0f;
-            titlePt = 8.6f; bodyPt = 7.8f; gapTBBase = 3.0f;
-        } else if (bubbleSize == 2) {
-            padXBase = 18.0f; padYBase = 14.0f; maxTextBase = 375.0f; minWBase = 200.0f;
-            titlePt = 11.4f; bodyPt = 10.2f; gapTBBase = 5.5f;
-        }
 
         const int padX = static_cast<int>(std::lround(S(padXBase)));
         const int padY = static_cast<int>(std::lround(S(padYBase)));
@@ -4084,21 +4104,30 @@ void RunNonNtfsOnDemandScan(const std::wstring& dirPath) {
     }).detach();
 }
 
+void AddOwnerDrawQuickMenuItem(HMENU menu, UINT id, const std::wstring& text, bool isSep = false) {
+    size_t idx = g_app.activeQuickMenu.size();
+    g_app.activeQuickMenu.push_back({ id, text, isSep });
+    AppendMenuW(menu, MF_OWNERDRAW | (isSep ? MF_SEPARATOR : 0),
+                isSep ? 0 : id,
+                reinterpret_cast<LPCWSTR>(static_cast<uintptr_t>(idx + 1)));
+}
+
 void ShowSegmentQuickMenu(HWND hwnd, const BarSegment& seg, POINT screenPt) {
     ScopedUiPhase uiPhase(L"ShowSegmentQuickMenu");
+    g_app.activeQuickMenu.clear();
     HMENU menu = CreatePopupMenu();
     if (seg.isDirectory) {
-        AppendMenuW(menu, MF_STRING, kSegMenuVisualChart, TrCur(UiStr::MenuViewRatio));
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AddOwnerDrawQuickMenuItem(menu, kSegMenuVisualChart, TrCur(UiStr::MenuViewRatio));
+        AddOwnerDrawQuickMenuItem(menu, 0, L"", true);
     }
-    AppendMenuW(menu, MF_STRING, kSegMenuOpen,        seg.isDirectory ? TrCur(UiStr::MenuOpenFolder) : TrCur(UiStr::MenuOpenFile));
-    AppendMenuW(menu, MF_STRING, kSegMenuLocate,      TrCur(UiStr::MenuLocate));
-    AppendMenuW(menu, MF_STRING, kSegMenuCopyPath,    TrCur(UiStr::MenuCopyPath));
-    AppendMenuW(menu, MF_STRING, kSegMenuProps,       TrCur(UiStr::MenuProps));
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kSegMenuNativeShell, TrCur(UiStr::MenuNativeShell));
+    AddOwnerDrawQuickMenuItem(menu, kSegMenuOpen,        seg.isDirectory ? TrCur(UiStr::MenuOpenFolder) : TrCur(UiStr::MenuOpenFile));
+    AddOwnerDrawQuickMenuItem(menu, kSegMenuLocate,      TrCur(UiStr::MenuLocate));
+    AddOwnerDrawQuickMenuItem(menu, kSegMenuCopyPath,    TrCur(UiStr::MenuCopyPath));
+    AddOwnerDrawQuickMenuItem(menu, kSegMenuProps,       TrCur(UiStr::MenuProps));
+    AddOwnerDrawQuickMenuItem(menu, 0, L"", true);
+    AddOwnerDrawQuickMenuItem(menu, kSegMenuNativeShell, TrCur(UiStr::MenuNativeShell));
 
-    g_app.keepBarAliveUntilMs = GetTickCount64() + 650;
+    g_app.keepBarAliveUntilMs = GetTickCount64() + 1200;
     UINT cmd = 0;
     bool midCaptured = false;
     POINT midPt{};
@@ -4110,8 +4139,10 @@ void ShowSegmentQuickMenu(HWND hwnd, const BarSegment& seg, POINT screenPt) {
         midCaptured = ScopedMenuMiddleClickHook::s_captured;
         midPt = ScopedMenuMiddleClickHook::s_pt;
     }
+    g_app.keepBarAliveUntilMs = GetTickCount64() + 1200;
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+    g_app.activeQuickMenu.clear();
     if (cmd == 0 && (midCaptured || (GetAsyncKeyState(VK_MBUTTON) & 0x8000))) {
         if (!midCaptured) GetCursorPos(&midPt);
         PushDiagCode(L"MENU_MCLICK_FWD", 1, L"Forwarded middle-click while segment menu open");
@@ -4439,9 +4470,9 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
             // 设置窗口最大化/全屏时，固定贴靠在底部预留预览带内，绝不跳到顶部遮挡标签栏和按钮
             top = refRc.bottom - barH - 2;
         } else {
-            top = refRc.bottom + 6;
+            top = (dockMode == 0) ? (refRc.bottom - barH - 1) : (refRc.bottom + 4);
             if (top + barH > workRc.bottom) {
-                if (refRc.top - barH - 6 >= workRc.top) top = refRc.top - barH - 6;
+                if (refRc.top - barH - 4 >= workRc.top) top = refRc.top - barH - 4;
                 else top = workRc.bottom - barH;
             }
         }
@@ -4481,17 +4512,22 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
     }
 
     RECT newRc{ left, top, left + barW, top + barH };
+    RECT actualRc{};
+    bool hasActualRc = (GetWindowRect(g_app.hwndBar, &actualRc) != FALSE);
     int oldW = g_app.lastBarRect.right - g_app.lastBarRect.left;
     int oldH = g_app.lastBarRect.bottom - g_app.lastBarRect.top;
-    bool sizeChanged = !wasVisible || (barW != oldW) || (barH != oldH);
-    bool posChanged  = !wasVisible || (newRc.left != g_app.lastBarRect.left) || (newRc.top != g_app.lastBarRect.top);
+    bool drifted = hasActualRc && (std::abs(actualRc.left - newRc.left) > 2 || std::abs(actualRc.top - newRc.top) > 2 ||
+                                   std::abs((actualRc.right - actualRc.left) - barW) > 2 ||
+                                   std::abs((actualRc.bottom - actualRc.top) - barH) > 2);
+    bool sizeChanged = !wasVisible || drifted || (barW != oldW) || (barH != oldH);
+    bool posChanged  = !wasVisible || drifted || (newRc.left != g_app.lastBarRect.left) || (newRc.top != g_app.lastBarRect.top);
 
     if (posChanged || sizeChanged || forceRepaint || zNeedsFix) {
         if (!anchorTopmost && (GetWindowLongW(g_app.hwndBar, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
             SetWindowPos(g_app.hwndBar, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             zNeedsFix = true;
         }
-        if (!wasVisible) {
+        if (!wasVisible || forceRepaint || zNeedsFix) {
             ApplyBarOpacity();
         }
         UINT swpFlags = SWP_NOACTIVATE | SWP_NOSENDCHANGING;
@@ -4508,10 +4544,19 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
             newRc.left, newRc.top, barW, barH,
             swpFlags
         );
+        // 兜底校验：若目标 insertAfter 未能将空间条提升至宿主上方（或仍不可见），直接提升至 HWND_TOP
+        if (!IsWindowVisible(g_app.hwndBar) || !IsBarAboveAnchor(anchorHwnd)) {
+            SetWindowPos(
+                g_app.hwndBar, anchorTopmost ? HWND_TOPMOST : HWND_TOP,
+                newRc.left, newRc.top, barW, barH,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW
+            );
+            ApplyBarOpacity();
+        }
         g_app.lastBarRect = newRc;
         g_app.lastBarAnchorHwnd = anchorHwnd;
-        g_app.barVisible = true;
-        SetTabWatchTimerState(true);
+        g_app.barVisible = (IsWindowVisible(g_app.hwndBar) != FALSE);
+        SetTabWatchTimerState(g_app.barVisible);
         if (sizeChanged || forceRepaint || !wasVisible || zNeedsFix) {
             InvalidateRect(g_app.hwndBar, nullptr, FALSE);
         }
@@ -4551,9 +4596,10 @@ void CheckActiveExplorerAndTabOnUiThread() {
             SyncBarPositionImmediate(nullptr, true);
             return;
         }
-        // 连续中键/右键操作触发的短暂焦点过渡期（或 fg 暂为 NULL），若原资源管理器仍可见则保持空间条不消失
+        // 连续中键/右键操作、菜单展开期间（uiModalDepth > 0）或短暂焦点过渡期，若原资源管理器仍可见则绝不隐藏空间条
         HWND prevValidExp = g_app.targetExplorer.load();
-        bool transientFg = IsTransientShellWindow(fg, prevValidExp);
+        bool modalActive = (g_app.uiModalDepth.load(std::memory_order_relaxed) > 0);
+        bool transientFg = modalActive || IsTransientShellWindow(fg, prevValidExp);
         bool inGrace = transientFg || (GetTickCount64() < g_app.keepBarAliveUntilMs);
         if (inGrace && prevValidExp && IsWindow(prevValidExp) && IsWindowVisible(prevValidExp) && !IsIconic(prevValidExp)) {
             if (transientFg && g_app.hwndBar) {
@@ -5458,7 +5504,8 @@ void UpdateSettingsTabVisibility(HWND hwnd, int tab) {
         IDC_GRP_DOCK_SYS, IDC_LBL_DOCK, IDC_COMBO_BOTTOM_DOCK,
         IDC_LBL_LCLICK, IDC_COMBO_LCLICK_MODE, IDC_LBL_MCLICK, IDC_COMBO_MCLICK_MODE,
         IDC_LBL_RCLICK, IDC_COMBO_RCLICK_MODE, IDC_LBL_SET_THEME, IDC_COMBO_SET_THEME, IDC_LBL_LANG, IDC_COMBO_LANG, IDC_CHK_AUTO_START, IDC_CHK_GUIDE_BUBBLES,
-        IDC_LBL_GUIDE_STYLE, IDC_COMBO_GUIDE_STYLE, IDC_LBL_GUIDE_SIZE, IDC_COMBO_GUIDE_SIZE,
+        IDC_LBL_GUIDE_STYLE, IDC_COMBO_GUIDE_STYLE, IDC_LBL_GUIDE_SIZE, IDC_COMBO_GUIDE_SIZE, IDC_EDIT_GUIDE_SCALE, IDC_LBL_GUIDE_PCT,
+        IDC_LBL_QMENU_SIZE, IDC_COMBO_QMENU_SIZE, IDC_EDIT_QMENU_SCALE, IDC_LBL_QMENU_PCT,
         IDC_LBL_EXT_REFRESH, IDC_COMBO_EXT_REFRESH, IDC_LBL_EXT_DELAY, IDC_EDIT_EXT_DELAY,
         IDC_GRP_FILTER, IDC_CHK_IGN_HIDDEN, IDC_CHK_IGN_SYSTEM,
         IDC_LBL_IGN_PRESET, IDC_COMBO_IGN_PRESET, IDC_BTN_ADD_PRESET,
@@ -5611,8 +5658,8 @@ void LayoutSettingsWindow(HWND hwnd) {
     mv(IDC_LBL_LABEL_PX,     col2X + col2W - lblPxW, f3 + S(3), lblPxW, S(18));
 
     // ---------- Tab 1: 交互与过滤（含语言切换，严格约束 yDock + hDock + gapY + hFilt == py + ph）----------
-    int hDock = S(192);
-    int hFilt = std::max(S(150), ph - hDock - gapY);
+    int hDock = S(220);
+    int hFilt = std::max(S(136), ph - hDock - gapY);
     int yDock = py;
     int yFilt = yDock + hDock + gapY;
 
@@ -5643,13 +5690,22 @@ void LayoutSettingsWindow(HWND hwnd) {
     mv(IDC_LBL_GUIDE_STYLE,   ix, d5 + S(3), S(68), S(18));
     mv(IDC_COMBO_GUIDE_STYLE, ix + S(70), d5, halfW - S(70), S(140));
     mv(IDC_LBL_GUIDE_SIZE,    col2X, d5 + S(3), S(68), S(18));
-    mv(IDC_COMBO_GUIDE_SIZE,  col2X + S(70), d5, col2W - S(70), S(140));
+    int gScaleW = S(42), pctW = S(16);
+    mv(IDC_COMBO_GUIDE_SIZE,  col2X + S(70), d5, std::max(S(64), col2W - S(70) - gScaleW - pctW - S(6)), S(140));
+    mv(IDC_EDIT_GUIDE_SCALE,  col2X + col2W - gScaleW - pctW - S(2), d5, gScaleW, S(21));
+    mv(IDC_LBL_GUIDE_PCT,     col2X + col2W - pctW, d5 + S(3), pctW, S(18));
 
     int d6 = yDock + S(160);
-    mv(IDC_LBL_EXT_REFRESH,   ix, d6 + S(3), S(68), S(18));
-    mv(IDC_COMBO_EXT_REFRESH, ix + S(70), d6, halfW - S(70), S(140));
-    mv(IDC_LBL_EXT_DELAY,     col2X, d6 + S(3), S(68), S(18));
-    mv(IDC_EDIT_EXT_DELAY,    col2X + S(70), d6, S(56), S(21));
+    mv(IDC_LBL_QMENU_SIZE,    ix, d6 + S(3), S(68), S(18));
+    mv(IDC_COMBO_QMENU_SIZE,  ix + S(70), d6, std::max(S(74), halfW - S(70) - gScaleW - pctW - S(6)), S(140));
+    mv(IDC_EDIT_QMENU_SCALE,  ix + halfW - gScaleW - pctW - S(2), d6, gScaleW, S(21));
+    mv(IDC_LBL_QMENU_PCT,     ix + halfW - pctW, d6 + S(3), pctW, S(18));
+
+    int d7 = yDock + S(188);
+    mv(IDC_LBL_EXT_REFRESH,   ix, d7 + S(3), S(68), S(18));
+    mv(IDC_COMBO_EXT_REFRESH, ix + S(70), d7, halfW - S(70), S(140));
+    mv(IDC_LBL_EXT_DELAY,     col2X, d7 + S(3), S(68), S(18));
+    mv(IDC_EDIT_EXT_DELAY,    col2X + S(70), d7, S(56), S(21));
 
     mv(IDC_GRP_FILTER, px, yFilt, pw, hFilt);
     int g1 = yFilt + S(20);
@@ -5815,6 +5871,7 @@ void RefreshSettingsWindowLanguage(HWND hwnd, int lang) {
     setTxt(IDC_CHK_GUIDE_BUBBLES, UiStr::ChkGuideBubbles);
     setTxt(IDC_LBL_GUIDE_STYLE,   UiStr::LblGuideStyle);
     setTxt(IDC_LBL_GUIDE_SIZE,    UiStr::LblGuideSize);
+    setTxt(IDC_LBL_QMENU_SIZE,    UiStr::LblQuickMenuSize);
     setTxt(IDC_LBL_EXT_REFRESH,   UiStr::LblExtRefresh);
     setTxt(IDC_LBL_EXT_DELAY,     UiStr::LblExtDelay);
     setTxt(IDC_CHK_IGN_HIDDEN,   UiStr::ChkIgnHidden);
@@ -5845,6 +5902,9 @@ void RefreshSettingsWindowLanguage(HWND hwnd, int lang) {
     });
     RepopulateComboKeepSel(hwnd, IDC_COMBO_GUIDE_SIZE, {
         Tr(UiStr::GuideSizeCompact, lang), Tr(UiStr::GuideSizeStd, lang), Tr(UiStr::GuideSizeLarge, lang)
+    });
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_QMENU_SIZE, {
+        Tr(UiStr::GuideSizeCompact, lang), Tr(UiStr::GuideSizeStd, lang), Tr(UiStr::GuideSizeLarge, lang), Tr(UiStr::MenuSizeXL, lang)
     });
     RepopulateComboKeepSel(hwnd, IDC_COMBO_EXT_REFRESH, {
         Tr(UiStr::ExtModeAuto, lang), Tr(UiStr::ExtModeDelay, lang),
@@ -5934,6 +5994,10 @@ void PopulateSettingsControls(HWND hwnd, const UserSettings& cur) {
     CheckDlgButton(hwnd, IDC_CHK_GUIDE_BUBBLES, cur.showGuideBubbles ? BST_CHECKED : BST_UNCHECKED);
     SendDlgItemMessageW(hwnd, IDC_COMBO_GUIDE_STYLE, CB_SETCURSEL, std::clamp(cur.guideBubbleStyle, 0, 3), 0);
     SendDlgItemMessageW(hwnd, IDC_COMBO_GUIDE_SIZE,  CB_SETCURSEL, std::clamp(cur.guideBubbleSize,  0, 2), 0);
+    SetDlgItemInt(hwnd, IDC_EDIT_GUIDE_SCALE, std::clamp(cur.guideBubbleScale, 50, 200), FALSE);
+    int qmIdx = (cur.quickMenuScale <= 92) ? 0 : ((cur.quickMenuScale <= 112) ? 1 : ((cur.quickMenuScale <= 137) ? 2 : 3));
+    SendDlgItemMessageW(hwnd, IDC_COMBO_QMENU_SIZE,  CB_SETCURSEL, qmIdx, 0);
+    SetDlgItemInt(hwnd, IDC_EDIT_QMENU_SCALE, std::clamp(cur.quickMenuScale, 70, 200), FALSE);
     SendDlgItemMessageW(hwnd, IDC_COMBO_EXT_REFRESH, CB_SETCURSEL, std::clamp(cur.externalRefreshMode, 0, 3), 0);
     SetDlgItemInt(hwnd, IDC_EDIT_EXT_DELAY, std::clamp(cur.externalRefreshDelaySec, 1, 60), FALSE);
     EnableWindow(GetDlgItem(hwnd, IDC_EDIT_EXT_DELAY), cur.externalRefreshMode == 1 ? TRUE : FALSE);
@@ -5997,6 +6061,8 @@ UserSettings ReadSettingsFromControls(HWND hwnd) {
     s.showGuideBubbles  = (IsDlgButtonChecked(hwnd, IDC_CHK_GUIDE_BUBBLES) == BST_CHECKED);
     s.guideBubbleStyle  = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_GUIDE_STYLE, CB_GETCURSEL, 0, 0)), 0, 3);
     s.guideBubbleSize         = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_GUIDE_SIZE,  CB_GETCURSEL, 0, 0)), 0, 2);
+    s.guideBubbleScale        = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_GUIDE_SCALE, nullptr, FALSE)), 50, 200);
+    s.quickMenuScale          = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_QMENU_SCALE, nullptr, FALSE)), 70, 200);
     s.externalRefreshMode     = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_EXT_REFRESH, CB_GETCURSEL, 0, 0)), 0, 3);
     s.externalRefreshDelaySec = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_EXT_DELAY, nullptr, FALSE)), 1, 60);
     s.ignoreHiddenItems = (IsDlgButtonChecked(hwnd, IDC_CHK_IGN_HIDDEN) == BST_CHECKED);
@@ -6256,6 +6322,13 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             addCtrl(L"STATIC", L"泡泡尺寸:", 0, IDC_LBL_GUIDE_SIZE);
             HWND cbGSize = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_GUIDE_SIZE);
             for (int k = 0; k < 3; ++k) SendMessageW(cbGSize, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L""));
+            addCtrl(L"EDIT", L"100", WS_BORDER | ES_NUMBER, IDC_EDIT_GUIDE_SCALE);
+            addCtrl(L"STATIC", L"%", 0, IDC_LBL_GUIDE_PCT);
+            addCtrl(L"STATIC", L"快捷菜单大小:", 0, IDC_LBL_QMENU_SIZE);
+            HWND cbQmSize = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_QMENU_SIZE);
+            for (int k = 0; k < 4; ++k) SendMessageW(cbQmSize, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L""));
+            addCtrl(L"EDIT", L"100", WS_BORDER | ES_NUMBER, IDC_EDIT_QMENU_SCALE);
+            addCtrl(L"STATIC", L"%", 0, IDC_LBL_QMENU_PCT);
             addCtrl(L"STATIC", L"外部/网络盘:", 0, IDC_LBL_EXT_REFRESH);
             HWND cbExtRef = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_EXT_REFRESH);
             for (int k = 0; k < 4; ++k) SendMessageW(cbExtRef, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L""));
@@ -6727,17 +6800,32 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     id == IDC_COMBO_LCLICK_MODE || id == IDC_COMBO_MCLICK_MODE || id == IDC_COMBO_RCLICK_MODE ||
                     id == IDC_CHK_SHOW_BORDER || id == IDC_CHK_FILE_INFO || id == IDC_CHK_FOLDER_INFO ||
                     id == IDC_CHK_IGN_HIDDEN || id == IDC_CHK_IGN_SYSTEM || id == IDC_CHK_GUIDE_BUBBLES ||
-                    id == IDC_COMBO_GUIDE_STYLE || id == IDC_COMBO_GUIDE_SIZE ||
+                    id == IDC_COMBO_GUIDE_STYLE || id == IDC_COMBO_GUIDE_SIZE || id == IDC_EDIT_GUIDE_SCALE ||
+                    id == IDC_COMBO_QMENU_SIZE || id == IDC_EDIT_QMENU_SCALE ||
                     id == IDC_COMBO_EXT_REFRESH || id == IDC_EDIT_EXT_DELAY ||
                     id == IDC_EDIT_HEIGHT || id == IDC_EDIT_OPACITY || id == IDC_EDIT_RADIUS ||
                     id == IDC_EDIT_SEG_GAP || id == IDC_EDIT_FONT_SIZE || id == IDC_EDIT_LABEL_WIDTH ||
                     id == IDC_EDIT_IDLE_TITLE || (id >= IDC_EDIT_ICON_APP && id <= IDC_EDIT_ICON_ERROR)) {
+                    if (id == IDC_COMBO_GUIDE_SIZE && code == CBN_SELCHANGE) {
+                        int gSel = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_GUIDE_SIZE, CB_GETCURSEL, 0, 0));
+                        int pct = (gSel == 0) ? 80 : ((gSel == 2) ? 125 : 100);
+                        g_app.populatingSettings = true;
+                        SetDlgItemInt(hwnd, IDC_EDIT_GUIDE_SCALE, pct, FALSE);
+                        g_app.populatingSettings = false;
+                    } else if (id == IDC_COMBO_QMENU_SIZE && code == CBN_SELCHANGE) {
+                        int qSel = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_QMENU_SIZE, CB_GETCURSEL, 0, 0));
+                        const int kQmPct[4] = { 85, 100, 125, 150 };
+                        int pct = (qSel >= 0 && qSel < 4) ? kQmPct[qSel] : 100;
+                        g_app.populatingSettings = true;
+                        SetDlgItemInt(hwnd, IDC_EDIT_QMENU_SCALE, pct, FALSE);
+                        g_app.populatingSettings = false;
+                    }
                     UserSettings live = ReadSettingsFromControls(hwnd);
                     if (id == IDC_COMBO_EXT_REFRESH) {
                         EnableWindow(GetDlgItem(hwnd, IDC_EDIT_EXT_DELAY), live.externalRefreshMode == 1 ? TRUE : FALSE);
                     }
                     ApplySettingsLive(live, false);
-                    if ((id == IDC_COMBO_GUIDE_STYLE || id == IDC_COMBO_GUIDE_SIZE) && live.showGuideBubbles) {
+                    if ((id == IDC_COMBO_GUIDE_STYLE || id == IDC_COMBO_GUIDE_SIZE || id == IDC_EDIT_GUIDE_SCALE) && live.showGuideBubbles) {
                         HWND hCtl = GetDlgItem(hwnd, id);
                         RECT crc{};
                         if (hCtl && GetWindowRect(hCtl, &crc)) {
@@ -6884,7 +6972,11 @@ void OpenSettingsWindow() {
         if (IsIconic(g_app.hwndSettings)) ShowWindow(g_app.hwndSettings, SW_RESTORE);
         else if (!IsWindowVisible(g_app.hwndSettings)) ShowWindow(g_app.hwndSettings, SW_SHOW);
         SetForegroundWindow(g_app.hwndSettings);
+        g_app.lastBarAnchorHwnd = nullptr;
+        ApplyBarOpacity();
         CheckActiveExplorerAndTabOnUiThread();
+        SyncBarPositionImmediate(g_app.targetExplorer.load(), true);
+        if (g_app.hwndBar) SetTimer(g_app.hwndBar, kTimerPostSettingsSyncId, 120, nullptr);
         return;
     }
 
@@ -6925,8 +7017,13 @@ void OpenSettingsWindow() {
     );
     ApplyAppWindowIcons();
     ShowWindow(g_app.hwndSettings, SW_SHOW);
+    SetForegroundWindow(g_app.hwndSettings);
     UpdateWindow(g_app.hwndSettings);
+    g_app.lastBarAnchorHwnd = nullptr;
+    ApplyBarOpacity();
     CheckActiveExplorerAndTabOnUiThread();
+    SyncBarPositionImmediate(g_app.targetExplorer.load(), true);
+    if (g_app.hwndBar) SetTimer(g_app.hwndBar, kTimerPostSettingsSyncId, 120, nullptr);
 }
 
 // ----------------------------------------------------------------------------
@@ -6946,6 +7043,105 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
+
+        case WM_MEASUREITEM: {
+            auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+            if (mis && mis->CtlType == ODT_MENU && mis->itemData > 0) {
+                size_t idx = static_cast<size_t>(mis->itemData - 1);
+                if (idx < g_app.activeQuickMenu.size()) {
+                    const auto& it = g_app.activeQuickMenu[idx];
+                    int qPct = 100;
+                    { std::shared_lock lock(g_app.settingsMutex); qPct = std::clamp(g_app.settings.quickMenuScale, 70, 200); }
+                    float sc = GetDpiScale(hwnd) * (static_cast<float>(qPct) / 100.0f);
+                    if (it.isSep) {
+                        mis->itemWidth  = static_cast<UINT>(std::lround(140.0f * sc));
+                        mis->itemHeight = static_cast<UINT>(std::max(6L, std::lround(9.0f * sc)));
+                    } else {
+                        HDC hdc = GetDC(hwnd);
+                        HFONT hFont = CreateFontW(-static_cast<int>(std::lround(13.0f * sc)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                                  DEFAULT_PITCH, L"Microsoft YaHei UI");
+                        HFONT oldF = hdc ? static_cast<HFONT>(SelectObject(hdc, hFont)) : nullptr;
+                        SIZE sz{ 120, 20 };
+                        if (hdc) GetTextExtentPoint32W(hdc, it.text.c_str(), static_cast<int>(it.text.size()), &sz);
+                        if (hdc && oldF) SelectObject(hdc, oldF);
+                        if (hFont) DeleteObject(hFont);
+                        if (hdc) ReleaseDC(hwnd, hdc);
+                        mis->itemWidth  = static_cast<UINT>(std::max<LONG>(static_cast<LONG>(std::lround(140.0f * sc)), sz.cx + static_cast<LONG>(std::lround(36.0f * sc))));
+                        mis->itemHeight = static_cast<UINT>(std::max<LONG>(20, std::lround(28.0f * sc)));
+                    }
+                    return TRUE;
+                }
+            }
+            break;
+        }
+
+        case WM_DRAWITEM: {
+            auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+            if (dis && dis->CtlType == ODT_MENU && dis->itemData > 0) {
+                size_t idx = static_cast<size_t>(dis->itemData - 1);
+                if (idx < g_app.activeQuickMenu.size()) {
+                    const auto& it = g_app.activeQuickMenu[idx];
+                    int qPct = 100, bgMode = 0;
+                    {
+                        std::shared_lock lock(g_app.settingsMutex);
+                        qPct   = std::clamp(g_app.settings.quickMenuScale, 70, 200);
+                        bgMode = g_app.settings.barBgMode;
+                    }
+                    bool dark = (bgMode == 0) ? g_app.cachedSysDark.load() : (bgMode == 2);
+                    float sc = GetDpiScale(hwnd) * (static_cast<float>(qPct) / 100.0f);
+                    bool selected = (dis->itemState & ODS_SELECTED) != 0;
+
+                    COLORREF bgCol  = dark ? RGB(40, 42, 49) : RGB(250, 251, 253);
+                    COLORREF selCol = dark ? RGB(60, 118, 210) : RGB(224, 238, 255);
+                    COLORREF txtCol = dark ? RGB(240, 242, 248) : RGB(26, 30, 38);
+                    COLORREF sepCol = dark ? RGB(72, 76, 86) : RGB(218, 222, 230);
+
+                    HBRUSH hBg = CreateSolidBrush(bgCol);
+                    FillRect(dis->hDC, &dis->rcItem, hBg);
+                    DeleteObject(hBg);
+
+                    if (it.isSep) {
+                        int cy = (dis->rcItem.top + dis->rcItem.bottom) / 2;
+                        HPEN hPen = CreatePen(PS_SOLID, 1, sepCol);
+                        HPEN oldP = static_cast<HPEN>(SelectObject(dis->hDC, hPen));
+                        MoveToEx(dis->hDC, dis->rcItem.left + static_cast<int>(8 * sc), cy, nullptr);
+                        LineTo(dis->hDC, dis->rcItem.right - static_cast<int>(8 * sc), cy);
+                        SelectObject(dis->hDC, oldP);
+                        DeleteObject(hPen);
+                    } else {
+                        if (selected) {
+                            RECT hi = dis->rcItem;
+                            InflateRect(&hi, -static_cast<int>(3 * sc), -static_cast<int>(1 * sc));
+                            HBRUSH hSel = CreateSolidBrush(selCol);
+                            HPEN hNoPen = CreatePen(PS_NULL, 0, selCol);
+                            HGDIOBJ oldB = SelectObject(dis->hDC, hSel);
+                            HGDIOBJ oldP = SelectObject(dis->hDC, hNoPen);
+                            int rad = std::max(4, static_cast<int>(6 * sc));
+                            RoundRect(dis->hDC, hi.left, hi.top, hi.right, hi.bottom, rad, rad);
+                            SelectObject(dis->hDC, oldB);
+                            SelectObject(dis->hDC, oldP);
+                            DeleteObject(hSel);
+                            DeleteObject(hNoPen);
+                        }
+                        HFONT hFont = CreateFontW(-static_cast<int>(std::lround(13.0f * sc)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                                  DEFAULT_PITCH, L"Microsoft YaHei UI");
+                        HFONT oldF = static_cast<HFONT>(SelectObject(dis->hDC, hFont));
+                        SetBkMode(dis->hDC, TRANSPARENT);
+                        SetTextColor(dis->hDC, txtCol);
+                        RECT tr = dis->rcItem;
+                        tr.left += static_cast<int>(14 * sc);
+                        tr.right -= static_cast<int>(10 * sc);
+                        DrawTextW(dis->hDC, it.text.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        SelectObject(dis->hDC, oldF);
+                        DeleteObject(hFont);
+                    }
+                    return TRUE;
+                }
+            }
+            break;
+        }
 
         case WM_DWMCOMPOSITIONCHANGED:
             ApplyBarOpacity();
@@ -7025,9 +7221,26 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     HWND fgNow = GetForegroundWindow();
                     bool shouldShow = IsExplorerWindow(fgNow) ||
                         (g_app.hwndSettings && IsWindowVisible(g_app.hwndSettings) && !IsIconic(g_app.hwndSettings) && IsOwnAppWindowOrOwnedDialog(fgNow));
-                    if (shouldShow && (!g_app.barVisible || !IsWindowVisible(hwnd) || (IsExplorerWindow(fgNow) && !IsBarAboveAnchor(fgNow)))) {
-                        PushDiagCode(L"BAR_SELF_HEAL", 1, L"Heartbeat restored missing or occluded bar");
+                    bool alphaLow = false;
+                    BYTE curAlpha = 255;
+                    DWORD lFlags = 0;
+                    if (GetLayeredWindowAttributes(hwnd, nullptr, &curAlpha, &lFlags) && (lFlags & LWA_ALPHA) && curAlpha < 20) {
+                        alphaLow = true;
+                    }
+                    bool geoOff = false;
+                    if (IsExplorerWindow(fgNow) && IsWindowVisible(hwnd)) {
+                        RECT bRc{}, eRc{};
+                        if (GetWindowRect(hwnd, &bRc) && GetWindowRect(fgNow, &eRc)) {
+                            if (bRc.right <= eRc.left || bRc.left >= eRc.right || std::abs(bRc.bottom - eRc.bottom) > 64) {
+                                geoOff = true;
+                            }
+                        }
+                    }
+                    if (shouldShow && (!g_app.barVisible || !IsWindowVisible(hwnd) || alphaLow || geoOff || (IsExplorerWindow(fgNow) && !IsBarAboveAnchor(fgNow)))) {
+                        PushDiagCode(L"BAR_SELF_HEAL", 1, L"Heartbeat restored missing, occluded, or drifted bar");
+                        ApplyBarOpacity();
                         CheckActiveExplorerAndTabOnUiThread();
+                        SyncBarPositionImmediate(IsExplorerWindow(fgNow) ? fgNow : g_app.targetExplorer.load(), true);
                     }
                 }
                 SyncVisualStateAndTrayIcon();
@@ -7240,18 +7453,23 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
 
+        case WM_RBUTTONDOWN:
+            g_app.keepBarAliveUntilMs = GetTickCount64() + 1200;
+            return 0;
+
         case WM_RBUTTONUP: {
+            g_app.keepBarAliveUntilMs = GetTickCount64() + 1200;
             float x = static_cast<float>(LOWORD(lParam));
             float y = static_cast<float>(HIWORD(lParam));
             POINT pt{};
             GetCursorPos(&pt);
             if (g_app.leftLabelRect.Contains(x, y) && !g_app.uiData.currentPath.empty()) {
+                g_app.activeQuickMenu.clear();
                 HMENU menu = CreatePopupMenu();
-                AppendMenuW(menu, MF_STRING, kMenuRefreshDrive,     TrCur(UiStr::MenuRefreshDrive));
-                AppendMenuW(menu, MF_STRING, kMenuIgnoreCurrentDir, TrCur(UiStr::MenuIgnoreCurDir));
-                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, kMenuSettings,         TrCur(UiStr::MenuSettings));
-                g_app.keepBarAliveUntilMs = GetTickCount64() + 650;
+                AddOwnerDrawQuickMenuItem(menu, kMenuRefreshDrive,     TrCur(UiStr::MenuRefreshDrive));
+                AddOwnerDrawQuickMenuItem(menu, kMenuIgnoreCurrentDir, TrCur(UiStr::MenuIgnoreCurDir));
+                AddOwnerDrawQuickMenuItem(menu, 0, L"", true);
+                AddOwnerDrawQuickMenuItem(menu, kMenuSettings,         TrCur(UiStr::MenuSettings));
                 UINT lcmd = 0;
                 bool midCaptured = false;
                 POINT midPt{};
@@ -7263,8 +7481,10 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     midCaptured = ScopedMenuMiddleClickHook::s_captured;
                     midPt = ScopedMenuMiddleClickHook::s_pt;
                 }
+                g_app.keepBarAliveUntilMs = GetTickCount64() + 1200;
                 PostMessageW(hwnd, WM_NULL, 0, 0);
                 DestroyMenu(menu);
+                g_app.activeQuickMenu.clear();
                 if (lcmd != 0) {
                     PostMessageW(hwnd, WM_COMMAND, static_cast<WPARAM>(lcmd), 0);
                 } else if (midCaptured || (GetAsyncKeyState(VK_MBUTTON) & 0x8000)) {
