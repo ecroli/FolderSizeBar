@@ -5814,12 +5814,6 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             g_app.uiModalDepth.fetch_add(1, std::memory_order_relaxed);
             g_app.lastUiHeartbeatMs.store(GetTickCount64(), std::memory_order_relaxed);
             return 0;
-        case WM_EXITSIZEMOVE:
-            g_app.lastUiHeartbeatMs.store(GetTickCount64(), std::memory_order_relaxed);
-            if (g_app.uiModalDepth.load(std::memory_order_relaxed) > 0) {
-                g_app.uiModalDepth.fetch_sub(1, std::memory_order_relaxed);
-            }
-            return 0;
         case WM_CREATE: {
             float sc = GetDpiScale(hwnd);
             g_app.settingsUiFont = CreateFontW(-ScalePx(11, sc), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -6226,6 +6220,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
 
         case WM_EXITSIZEMOVE:
+            g_app.lastUiHeartbeatMs.store(GetTickCount64(), std::memory_order_relaxed);
+            if (g_app.uiModalDepth.load(std::memory_order_relaxed) > 0) {
+                g_app.uiModalDepth.fetch_sub(1, std::memory_order_relaxed);
+            }
             RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
             SyncBarPositionImmediate(g_app.targetExplorer.load(), false);
             return 0;
