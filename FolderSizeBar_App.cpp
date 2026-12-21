@@ -619,7 +619,7 @@ struct UserSettings {
     COLORREF     folderMonoColor        = RGB(30, 136, 229);
     COLORREF     fileMonoColor          = RGB(235, 128, 36);
     int          barHeight              = 36;
-    int          barOpacity             = 248;
+    int          barOpacity             = 255;
     int          cornerRadius           = 5;
     int          segmentGap             = 3;
     bool         showBorder             = true;
@@ -908,7 +908,7 @@ UserSettings LoadUserSettingsFrom(const std::wstring& ini) {
     s.folderMonoColor = static_cast<COLORREF>(GetPrivateProfileIntW(L"Appearance", L"FolderMonoColor", RGB(30, 136, 229), ini.c_str()));
     s.fileMonoColor   = static_cast<COLORREF>(GetPrivateProfileIntW(L"Appearance", L"FileMonoColor", RGB(235, 128, 36), ini.c_str()));
     s.barHeight       = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"BarHeight", 36, ini.c_str())), 28, 64);
-    s.barOpacity      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"BarOpacity", 248, ini.c_str())), 140, 255);
+    s.barOpacity      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"BarOpacity", 255, ini.c_str())), 140, 255);
     s.cornerRadius    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"CornerRadius", 5, ini.c_str())), 0, 12);
     s.segmentGap      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Appearance", L"SegmentGap", 3, ini.c_str())), 0, 8);
     s.showBorder      = GetPrivateProfileIntW(L"Appearance", L"ShowBorder", 1, ini.c_str()) != 0;
@@ -3811,7 +3811,7 @@ void HandleSegmentRightClick(HWND hwnd, const BarSegment& seg, POINT screenPt) {
 void SetTabWatchTimerState(bool active) {
     if (!g_app.hwndBar || g_app.tabTimerActive == active) return;
     g_app.tabTimerActive = active;
-    if (active) SetTimer(g_app.hwndBar, kTimerTabWatchId, 500, nullptr);
+    if (active) SetTimer(g_app.hwndBar, kTimerTabWatchId, 150, nullptr);
     else        KillTimer(g_app.hwndBar, kTimerTabWatchId);
 }
 
@@ -3826,16 +3826,86 @@ void HideBarImmediate() {
     SyncVisualStateAndTrayIcon();
 }
 
-bool IsTransientShellWindow(HWND hwnd) {
-    if (!hwnd) return true;
+bool IsPopupMenuOrFlyoutWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
     wchar_t cls[96] = {};
-    if (!GetClassNameW(hwnd, cls, 96)) return false;
+    if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) return false;
+    return (_wcsicmp(cls, L"#32768") == 0 ||
+            _wcsicmp(cls, L"Xaml_WindowedPopupClass") == 0 ||
+            _wcsicmp(cls, L"PopupHost") == 0 ||
+            _wcsicmp(cls, L"Auto-Suggest Dropdown") == 0 ||
+            _wcsicmp(cls, L"ComboLBox") == 0 ||
+            _wcsicmp(cls, L"DropDown") == 0);
+}
+
+bool IsGhostOrShadowWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return true;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
+    LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    if ((exStyle & WS_EX_TOPMOST) != 0) return true;
+    if ((exStyle & WS_EX_TRANSPARENT) != 0) return true;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return true;
+    }
+    if (exStyle & WS_EX_LAYERED) {
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha < 45) {
+            return true;
+        }
+    }
+    RECT rc{};
+    if (GetWindowRect(hwnd, &rc)) {
+        if ((rc.right - rc.left) <= 2 || (rc.bottom - rc.top) <= 2) return true;
+    }
+    wchar_t cls[96] = {};
+    if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0) {
+        if (_wcsicmp(cls, L"SysShadow") == 0 ||
+            _wcsicmp(cls, L"tooltips_class32") == 0 ||
+            _wcsicmp(cls, L"MSCTFIME UI") == 0 ||
+            _wcsicmp(cls, L"IME") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsBarAboveAnchor(HWND anchorHwnd) {
+    if (!g_app.hwndBar || !anchorHwnd) return false;
+    for (HWND w = GetWindow(anchorHwnd, GW_HWNDPREV); w != nullptr; w = GetWindow(w, GW_HWNDPREV)) {
+        if (w == g_app.hwndBar) return true;
+    }
+    return false;
+}
+
+bool IsTransientShellWindow(HWND hwnd, HWND prevExplorer = nullptr) {
+    if (!hwnd) return true;
+    if (prevExplorer && IsWindow(prevExplorer)) {
+        if (GetWindow(hwnd, GW_OWNER) == prevExplorer || GetAncestor(hwnd, GA_ROOTOWNER) == prevExplorer) {
+            return true;
+        }
+    }
+    wchar_t cls[96] = {};
+    if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) return false;
     return (_wcsicmp(cls, L"TaskSwitchingWnd") == 0 ||
             _wcsicmp(cls, L"MultitaskingViewFrame") == 0 ||
             _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+            _wcsicmp(cls, L"Xaml_WindowedPopupClass") == 0 ||
+            _wcsicmp(cls, L"PopupHost") == 0 ||
+            _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+            _wcsicmp(cls, L"Auto-Suggest Dropdown") == 0 ||
+            _wcsicmp(cls, L"ComboLBox") == 0 ||
+            _wcsicmp(cls, L"DropDown") == 0 ||
             _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
             _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
             _wcsicmp(cls, L"NotifyIconOverflowWindow") == 0 ||
+            _wcsicmp(cls, L"TaskListThumbnailWnd") == 0 ||
+            _wcsicmp(cls, L"Shell_InputSwitchTopLevelWindow") == 0 ||
+            _wcsicmp(cls, L"OperationStatusWindow") == 0 ||
+            _wcsicmp(cls, L"SysShadow") == 0 ||
+            _wcsicmp(cls, L"MSCTFIME UI") == 0 ||
+            _wcsicmp(cls, L"IME") == 0 ||
             _wcsicmp(cls, L"#32768") == 0);
 }
 
@@ -3994,23 +4064,20 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
     }
     if (top < workRc.top) top = workRc.top;
 
-    // 计算普通层 Z 序位置：跳过不可见、被 DWM 隐藏(cloaked)或 TOPMOST 的幽灵窗口，避免拖动时 Z 序抖动变暗
+    // 计算普通层 Z 序位置：跳过所有阴影/透明/幽灵/DWM 隐藏层，避免空间条被夹在半透明层后变暗或被遮挡
     bool anchorTopmost = (GetWindowLongW(anchorHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     HWND insertAfter = HWND_TOP;
     if (anchorTopmost) {
         insertAfter = HWND_TOPMOST;
     } else {
+        HWND fgNow = GetForegroundWindow();
+        bool anchorIsFg = (fgNow == anchorHwnd);
         HWND above = GetWindow(anchorHwnd, GW_HWNDPREV);
         while (above) {
-            bool skip = (above == g_app.hwndBar) ||
-                        !IsWindowVisible(above) ||
-                        IsIconic(above) ||
-                        ((GetWindowLongW(above, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
-            if (!skip) {
-                DWORD cloaked = 0;
-                if (SUCCEEDED(DwmGetWindowAttribute(above, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
-                    skip = true;
-                }
+            bool skip = (above == g_app.hwndBar) || IsGhostOrShadowWindow(above);
+            // 当宿主本身就在前台时，仅避让真实的右键菜单/Win11 弹层（绝不排到其他普通背景窗口下方）
+            if (!skip && anchorIsFg && !IsPopupMenuOrFlyoutWindow(above) && !IsOwnAppWindowOrOwnedDialog(above)) {
+                skip = true;
             }
             if (!skip) break;
             above = GetWindow(above, GW_HWNDPREV);
@@ -4018,16 +4085,12 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
         insertAfter = above ? above : HWND_TOP;
     }
 
-    // 当宿主窗口切换（如从设置预览切回资源管理器）或空间条不在宿主上方时强制重排 Z 序；纯拖动期间保持零重绘
-    bool wasVisible = g_app.barVisible;
+    // 使用系统真实可见性 IsWindowVisible 校正状态（防止 Win+D / 桌面切换导致 barVisible 假阳性永久隐藏）
+    bool wasVisible = g_app.barVisible && (IsWindowVisible(g_app.hwndBar) != FALSE);
     bool anchorChanged = (anchorHwnd != g_app.lastBarAnchorHwnd);
     bool zNeedsFix = !wasVisible || anchorChanged;
-    if (wasVisible) {
-        bool barAboveAnchor = false;
-        for (HWND w = GetWindow(anchorHwnd, GW_HWNDPREV); w != nullptr; w = GetWindow(w, GW_HWNDPREV)) {
-            if (w == g_app.hwndBar) { barAboveAnchor = true; break; }
-        }
-        if (!barAboveAnchor) zNeedsFix = true;
+    if (wasVisible && !IsBarAboveAnchor(anchorHwnd)) {
+        zNeedsFix = true;
     }
 
     RECT newRc{ left, top, left + barW, top + barH };
@@ -4038,8 +4101,11 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
 
     if (posChanged || sizeChanged || forceRepaint || zNeedsFix) {
         if (!anchorTopmost && (GetWindowLongW(g_app.hwndBar, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
-            SetWindowPos(g_app.hwndBar, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+            SetWindowPos(g_app.hwndBar, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             zNeedsFix = true;
+        }
+        if (!wasVisible) {
+            ApplyBarOpacity();
         }
         UINT swpFlags = SWP_NOACTIVATE | SWP_NOSENDCHANGING;
         if (!zNeedsFix)  swpFlags |= SWP_NOZORDER;
@@ -4047,7 +4113,8 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
         if (!posChanged) swpFlags |= SWP_NOMOVE;
         if (!sizeChanged) {
             swpFlags |= SWP_NOSIZE;
-            if (wasVisible && !forceRepaint) swpFlags |= SWP_NOREDRAW;
+            // 仅在纯平移拖动（Z 序未变、尺寸未变、原本可见）时启用 SWP_NOREDRAW；Z 序修复时必须正常重绘防止 DWM 变暗残帧
+            if (wasVisible && !forceRepaint && !zNeedsFix) swpFlags |= SWP_NOREDRAW;
         }
         SetWindowPos(
             g_app.hwndBar, zNeedsFix ? insertAfter : nullptr,
@@ -4058,7 +4125,7 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
         g_app.lastBarAnchorHwnd = anchorHwnd;
         g_app.barVisible = true;
         SetTabWatchTimerState(true);
-        if (sizeChanged || forceRepaint || !wasVisible) {
+        if (sizeChanged || forceRepaint || !wasVisible || zNeedsFix) {
             InvalidateRect(g_app.hwndBar, nullptr, FALSE);
         }
     }
@@ -4098,11 +4165,11 @@ void CheckActiveExplorerAndTabOnUiThread() {
         }
         // 连续中键/右键操作触发的短暂焦点过渡期（或 fg 暂为 NULL），若原资源管理器仍可见则保持空间条不消失
         HWND prevValidExp = g_app.targetExplorer.load();
-        bool transientFg = IsTransientShellWindow(fg);
+        bool transientFg = IsTransientShellWindow(fg, prevValidExp);
         bool inGrace = transientFg || (GetTickCount64() < g_app.keepBarAliveUntilMs);
         if (inGrace && prevValidExp && IsWindow(prevValidExp) && IsWindowVisible(prevValidExp) && !IsIconic(prevValidExp)) {
             if (transientFg && g_app.hwndBar) {
-                SetTimer(g_app.hwndBar, kTimerHideGraceId, 180, nullptr);
+                SetTimer(g_app.hwndBar, kTimerHideGraceId, 260, nullptr);
             }
             SyncBarPositionImmediate(prevValidExp, false);
             return;
@@ -4143,16 +4210,26 @@ void CALLBACK WinEventProc(
 
     if (event == EVENT_SYSTEM_FOREGROUND ||
         event == EVENT_SYSTEM_MINIMIZESTART ||
-        event == EVENT_SYSTEM_MINIMIZEEND) {
+        event == EVENT_SYSTEM_MINIMIZEEND ||
+        event == EVENT_SYSTEM_MOVESIZEEND ||
+        event == EVENT_SYSTEM_MENUEND ||
+        event == EVENT_SYSTEM_MENUPOPUPEND ||
+        event == EVENT_SYSTEM_CAPTUREEND ||
+        event == EVENT_SYSTEM_SWITCHEND) {
         CheckActiveExplorerAndTabOnUiThread();
         return;
     }
 
-    if (event == EVENT_OBJECT_NAMECHANGE || event == EVENT_OBJECT_SHOW ||
+    if (event == EVENT_OBJECT_FOCUS ||
+        event == EVENT_OBJECT_NAMECHANGE || event == EVENT_OBJECT_SHOW ||
         event == EVENT_OBJECT_REORDER || event == EVENT_OBJECT_SELECTION ||
         event == EVENT_OBJECT_SELECTIONWITHIN) {
         HWND curExp = g_app.targetExplorer.load();
         if (curExp && (hwnd == curExp || GetAncestor(hwnd, GA_ROOT) == curExp)) {
+            // 点击已处于前台的资源管理器内部时，系统会把资源管理器提到空间条之上且不发 FOREGROUND；此处零延迟立即拉回 Z 序
+            if (g_app.barEnabled.load() && (!g_app.barVisible || !IsWindowVisible(g_app.hwndBar) || !IsBarAboveAnchor(curExp))) {
+                SyncBarPositionImmediate(curExp, false);
+            }
             HWND activeTab = GetActiveExplorerTabHwnd(curExp);
             g_app.targetTab.store(activeTab);
             // 60ms 节流合并高频事件风暴，显著降低后台 COM 查询 CPU 占用
@@ -4162,6 +4239,8 @@ void CALLBACK WinEventProc(
                 g_app.lastWakeTickMs.store(now);
                 SetEvent(g_app.wakeBgEvent);
             }
+        } else if (event == EVENT_OBJECT_FOCUS && hwnd && IsExplorerWindow(GetAncestor(hwnd, GA_ROOT))) {
+            CheckActiveExplorerAndTabOnUiThread();
         }
     }
 }
@@ -6453,6 +6532,14 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_ERASEBKGND:
             return 1;
 
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        case WM_DWMCOMPOSITIONCHANGED:
+            ApplyBarOpacity();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+
         case WM_DEVICECHANGE: {
             if (wParam == DBT_DEVICEQUERYREMOVE || wParam == DBT_DEVICEREMOVEPENDING ||
                 wParam == DBT_DEVICEREMOVECOMPLETE || wParam == DBT_DEVICEARRIVAL) {
@@ -6509,6 +6596,15 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 CheckActiveExplorerAndTabOnUiThread();
             } else if (wParam == kTimerHeartbeatId) {
                 g_app.lastUiHeartbeatMs.store(GetTickCount64());
+                if (g_app.barEnabled.load()) {
+                    HWND fgNow = GetForegroundWindow();
+                    bool shouldShow = IsExplorerWindow(fgNow) ||
+                        (g_app.hwndSettings && IsWindowVisible(g_app.hwndSettings) && !IsIconic(g_app.hwndSettings) && IsOwnAppWindowOrOwnedDialog(fgNow));
+                    if (shouldShow && (!g_app.barVisible || !IsWindowVisible(hwnd) || (IsExplorerWindow(fgNow) && !IsBarAboveAnchor(fgNow)))) {
+                        PushDiagCode(L"BAR_SELF_HEAL", 1, L"Heartbeat restored missing or occluded bar");
+                        CheckActiveExplorerAndTabOnUiThread();
+                    }
+                }
                 SyncVisualStateAndTrayIcon();
             } else if (wParam == kTimerPostSettingsSyncId) {
                 KillTimer(hwnd, kTimerPostSettingsSyncId);
@@ -6556,6 +6652,12 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_app.uiData = g_app.sharedData;
             }
             g_app.hoveredIdx = -2;
+            if (g_app.barEnabled.load() && (!g_app.barVisible || !IsWindowVisible(hwnd))) {
+                HWND exp = g_app.targetExplorer.load();
+                if (exp && IsWindow(exp) && !IsIconic(exp)) {
+                    SyncBarPositionImmediate(exp, true);
+                }
+            }
             SyncVisualStateAndTrayIcon();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
