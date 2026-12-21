@@ -5033,7 +5033,7 @@ void PaintBar(HWND hwnd) {
         constexpr uint64_t kGB = 1024ULL * 1024ULL * 1024ULL;
         previewSnap.dirTotalSize = 128ULL * kGB;
         auto addE = [&](const wchar_t* nm, uint64_t gb, bool isDir) {
-            MftDirEntry e{};
+            fsbar::engine::ChildEntry e{};
             e.name = nm;
             e.size = gb * kGB;
             e.ratio = static_cast<float>(static_cast<double>(e.size) / static_cast<double>(previewSnap.dirTotalSize));
@@ -5100,8 +5100,8 @@ void PaintBar(HWND hwnd) {
     Gdiplus::RectF iconRc(11.0f * dpiScale, (static_cast<float>(h) - iconSize) * 0.5f, iconSize, iconSize);
     // 模式 A：选中项属性模式（设置页签 2“文件属性”下强制预览属性条；其他页签下优先展示彩色分段空间条）
     bool usePropMode = false;
-    SelectedItemInfo synthItem{};
-    const SelectedItemInfo* propItemPtr = &data.selectedItem;
+    SelectedItemDetails synthItem{};
+    const SelectedItemDetails* propItemPtr = &data.selectedItem;
     if (settingsPreview) {
         if (g_app.settingsActiveTab == 2) {
             usePropMode = true;
