@@ -33,6 +33,7 @@
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <gdiplus.h>
+#include <psapi.h>
 
 #include <algorithm>
 #include <array>
@@ -67,6 +68,7 @@
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "psapi.lib")
 
 namespace {
 
@@ -589,14 +591,45 @@ enum class AppVisualState : int {
 };
 
 // 零磁盘写入的共享内存崩溃面包屑结构 (4 KB)
+constexpr size_t kShmEventRingCap = 40;
 struct SharedCrashBreadcrumb {
+    uint32_t version;
+    uint32_t ringWriteCount;
     uint64_t uptimeSec;
     uint64_t dirTotalSize;
+    uint64_t lastUiHeartbeatMs;
+    uint64_t uiPhaseStartMs;
+    uint64_t bgLastTickMs;
+    uint64_t watchdogLastTickMs;
+    uint64_t workingSetBytes;
+    uint64_t privateBytes;
+    DWORD    uiThreadId;
+    DWORD    bgThreadId;
+    DWORD    lastWin32Err;
+    DWORD    gdiObjCount;
+    DWORD    userObjCount;
+    UINT     uiLastMsg;
     int32_t  queryState;
+    int32_t  visualState;
+    int32_t  barEnabled;
+    int32_t  barVisible;
+    int32_t  settingsOpen;
+    int32_t  hasRecentError;
+    int32_t  uiModalDepth;
+    int32_t  systemSuspended;
+    int32_t  uiLang;
+    uintptr_t targetExplorerHwnd;
+    uintptr_t targetTabHwnd;
+    uintptr_t lastBarAnchorHwnd;
     wchar_t  lastTime[32];
     wchar_t  currentPath[300];
     wchar_t  selectedPath[300];
     wchar_t  lastEvent[200];
+    wchar_t  uiActivePhase[64];
+    wchar_t  bgActivePhase[64];
+    wchar_t  volumeSummary[256];
+    wchar_t  lastStallUiRip[160];
+    wchar_t  eventRing[kShmEventRingCap][192];
 };
 
 // ----------------------------------------------------------------------------
@@ -2188,6 +2221,9 @@ struct AppState {
     std::atomic<bool>     crashReportWritten{ false };
     std::atomic<bool>     cachedSysDark{ false };
     std::atomic<DWORD>    uiThreadId{ 0 };
+    std::atomic<DWORD>    bgThreadId{ 0 };
+    std::atomic<const wchar_t*> bgActivePhase{ L"Init" };
+    std::atomic<uint64_t> bgLastTickMs{ 0 };
     std::atomic<int>      uiModalDepth{ 0 };
     std::atomic<UINT>     uiLastMsg{ 0 };
     std::atomic<const wchar_t*> uiActivePhase{ L"Idle" };
@@ -2273,29 +2309,79 @@ struct ScopedUiPhase {
     explicit ScopedUiPhase(const wchar_t* phase)
         : prevPhase(g_app.uiActivePhase.load(std::memory_order_relaxed)),
           prevStartMs(g_app.uiPhaseStartMs.load(std::memory_order_relaxed)) {
+        uint64_t nowMs = GetTickCount64();
         g_app.uiActivePhase.store(phase, std::memory_order_relaxed);
-        g_app.uiPhaseStartMs.store(GetTickCount64(), std::memory_order_relaxed);
+        g_app.uiPhaseStartMs.store(nowMs, std::memory_order_relaxed);
+        if (g_app.sharedCrumb && phase) {
+            wcsncpy_s(g_app.sharedCrumb->uiActivePhase, phase, _TRUNCATE);
+            g_app.sharedCrumb->uiPhaseStartMs = nowMs;
+        }
     }
     ~ScopedUiPhase() {
         g_app.uiActivePhase.store(prevPhase, std::memory_order_relaxed);
         g_app.uiPhaseStartMs.store(prevStartMs, std::memory_order_relaxed);
+        if (g_app.sharedCrumb && prevPhase) {
+            wcsncpy_s(g_app.sharedCrumb->uiActivePhase, prevPhase, _TRUNCATE);
+            g_app.sharedCrumb->uiPhaseStartMs = prevStartMs;
+        }
     }
 };
 
 
-void UpdateSharedBreadcrumbInRam(const std::wstring& latestEvent = L"") {
-    if (!g_app.sharedCrumb) return;
-    g_app.sharedCrumb->uptimeSec = (GetTickCount64() - g_app.startTickMs) / 1000;
-    wcsncpy_s(g_app.sharedCrumb->lastTime, GetTimestampReadable().c_str(), _TRUNCATE);
+void UpdateSharedBreadcrumbInRam(const std::wstring& latestEvent = L"", bool includeHeavyStats = false) {
+    auto* c = g_app.sharedCrumb;
+    if (!c) return;
+    uint64_t nowMs = GetTickCount64();
+    c->version            = 2;
+    c->uptimeSec          = (nowMs >= g_app.startTickMs) ? ((nowMs - g_app.startTickMs) / 1000) : 0;
+    c->lastUiHeartbeatMs  = g_app.lastUiHeartbeatMs.load(std::memory_order_relaxed);
+    c->uiPhaseStartMs     = g_app.uiPhaseStartMs.load(std::memory_order_relaxed);
+    c->bgLastTickMs       = g_app.bgLastTickMs.load(std::memory_order_relaxed);
+    c->uiThreadId         = g_app.uiThreadId.load(std::memory_order_relaxed);
+    c->bgThreadId         = g_app.bgThreadId.load(std::memory_order_relaxed);
+    c->lastWin32Err       = g_app.lastDiagWin32Err.load(std::memory_order_relaxed);
+    c->uiLastMsg          = g_app.uiLastMsg.load(std::memory_order_relaxed);
+    c->visualState        = static_cast<int32_t>(g_app.currentVisual);
+    c->barEnabled         = g_app.barEnabled.load(std::memory_order_relaxed) ? 1 : 0;
+    c->barVisible         = g_app.barVisible ? 1 : 0;
+    c->settingsOpen       = (g_app.hwndSettings && IsWindow(g_app.hwndSettings) && IsWindowVisible(g_app.hwndSettings)) ? 1 : 0;
+    c->hasRecentError     = g_app.hasRecentError.load(std::memory_order_relaxed) ? 1 : 0;
+    c->uiModalDepth       = g_app.uiModalDepth.load(std::memory_order_relaxed);
+    c->systemSuspended    = g_app.systemSuspended.load(std::memory_order_relaxed) ? 1 : 0;
+    c->uiLang             = g_uiLang.load(std::memory_order_relaxed);
+    c->targetExplorerHwnd = reinterpret_cast<uintptr_t>(g_app.targetExplorer.load(std::memory_order_relaxed));
+    c->targetTabHwnd      = reinterpret_cast<uintptr_t>(g_app.targetTab.load(std::memory_order_relaxed));
+    c->lastBarAnchorHwnd  = reinterpret_cast<uintptr_t>(g_app.lastBarAnchorHwnd);
+
+    const wchar_t* up = g_app.uiActivePhase.load(std::memory_order_relaxed);
+    const wchar_t* bp = g_app.bgActivePhase.load(std::memory_order_relaxed);
+    if (up) wcsncpy_s(c->uiActivePhase, up, _TRUNCATE);
+    if (bp) wcsncpy_s(c->bgActivePhase, bp, _TRUNCATE);
+
+    wcsncpy_s(c->lastTime, GetTimestampReadable().c_str(), _TRUNCATE);
     if (!latestEvent.empty()) {
-        wcsncpy_s(g_app.sharedCrumb->lastEvent, latestEvent.c_str(), _TRUNCATE);
+        wcsncpy_s(c->lastEvent, latestEvent.c_str(), _TRUNCATE);
     }
     if (g_app.dataMutex.try_lock()) {
-        g_app.sharedCrumb->dirTotalSize = g_app.sharedData.dirTotalSize;
-        g_app.sharedCrumb->queryState   = g_app.sharedData.queryState;
-        wcsncpy_s(g_app.sharedCrumb->currentPath, g_app.sharedData.currentPath.c_str(), _TRUNCATE);
-        wcsncpy_s(g_app.sharedCrumb->selectedPath, g_app.sharedData.selectedItem.fullPath.c_str(), _TRUNCATE);
+        c->dirTotalSize = g_app.sharedData.dirTotalSize;
+        c->queryState   = g_app.sharedData.queryState;
+        wcsncpy_s(c->currentPath, g_app.sharedData.currentPath.c_str(), _TRUNCATE);
+        wcsncpy_s(c->selectedPath, g_app.sharedData.selectedItem.fullPath.c_str(), _TRUNCATE);
         g_app.dataMutex.unlock();
+    }
+    if (includeHeavyStats) {
+        c->watchdogLastTickMs = nowMs;
+        HANDLE hSelf = GetCurrentProcess();
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof(pmc);
+        if (GetProcessMemoryInfo(hSelf, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+            c->workingSetBytes = pmc.WorkingSetSize;
+            c->privateBytes    = pmc.PrivateUsage;
+        }
+        c->gdiObjCount  = GetGuiResources(hSelf, GR_GDIOBJECTS);
+        c->userObjCount = GetGuiResources(hSelf, GR_USEROBJECTS);
+        std::wstring vs = g_app.volumes.GetDiagnosticVolumeSummary();
+        wcsncpy_s(c->volumeSummary, vs.c_str(), _TRUNCATE);
     }
 }
 
@@ -2311,14 +2397,20 @@ const wchar_t* VisualStateToCodeName(AppVisualState st) {
 }
 
 void PushDiagEvent(const std::wstring& msg) {
+    std::wostringstream oss;
+    oss << L"[" << GetTimestampReadable()
+        << L"][TID=" << GetCurrentThreadId()
+        << L"][ST=" << VisualStateToCodeName(g_app.currentVisual)
+        << L"] " << msg;
+    std::wstring line = oss.str();
     if (g_app.eventLogMutex.try_lock()) {
-        std::wostringstream oss;
-        oss << L"[" << GetTimestampReadable()
-            << L"][TID=" << GetCurrentThreadId()
-            << L"][ST=" << VisualStateToCodeName(g_app.currentVisual)
-            << L"] " << msg;
-        g_app.recentEvents.push_back(oss.str());
+        g_app.recentEvents.push_back(line);
         if (g_app.recentEvents.size() > 200) g_app.recentEvents.pop_front();
+        if (g_app.sharedCrumb) {
+            uint32_t slot = g_app.sharedCrumb->ringWriteCount % static_cast<uint32_t>(kShmEventRingCap);
+            wcsncpy_s(g_app.sharedCrumb->eventRing[slot], line.c_str(), _TRUNCATE);
+            g_app.sharedCrumb->ringWriteCount++;
+        }
         g_app.eventLogMutex.unlock();
     }
     UpdateSharedBreadcrumbInRam(msg);
@@ -2345,6 +2437,11 @@ const wchar_t* ExceptionCodeToName(DWORD code) {
         case 0xC0000409:                      return L"STATUS_STACK_BUFFER_OVERRUN / FAST_FAIL";
         case 0xC000041D:                      return L"STATUS_FATAL_USER_CALLBACK_EXCEPTION";
         case 0xE06D7363:                      return L"C++ Unhandled Exception (MSVC)";
+        case 0xCFFFFFFF:                      return L"STATUS_APPLICATION_HANG (无响应被系统/用户强制终止)";
+        case 0xC0000374:                      return L"STATUS_HEAP_CORRUPTION (堆内存损坏)";
+        case 0x40010004:                      return L"DBG_TERMINATE_PROCESS (外部强制结束进程)";
+        case 0xC000013A:                      return L"STATUS_CONTROL_C_EXIT (系统关机/会话中止)";
+        case 0x80000003:                      return L"STATUS_BREAKPOINT";
         default:                              return L"Abnormal Termination / Unknown Code";
     }
 }
@@ -2487,8 +2584,12 @@ std::wstring WriteDiagnosticReport(const wchar_t* kind, DWORD exceptionCode = 0,
         << L"查询状态码:          " << curState << L" | 目录统计大小: " << FormatBytes(curTotal) << L"\r\n\r\n";
 
     if (uiTid != 0 && uiTid != GetCurrentThreadId()) {
+        std::wstring uiRip = CaptureRemoteThreadRip(uiTid);
+        if (g_app.sharedCrumb) {
+            wcsncpy_s(g_app.sharedCrumb->lastStallUiRip, uiRip.c_str(), _TRUNCATE);
+        }
         oss << L"[目标 UI 线程卡顿现场 (Live UI Thread Snapshot)]\r\n"
-            << L"  UI TID=" << uiTid << L" | 当前指令地址(RIP): " << CaptureRemoteThreadRip(uiTid) << L"\r\n\r\n";
+            << L"  UI TID=" << uiTid << L" | 当前指令地址(RIP): " << uiRip << L"\r\n\r\n";
     }
     oss << L"[当前线程调用栈 (Stack Backtrace)]\r\n";
     void* frames[24] = {};
@@ -2570,9 +2671,132 @@ void AppPureCallHandler() {
     std::abort();
 }
 
-// 进程外守护模式 (--crash-monitor <parentPid>)：平时 0% CPU、0 磁盘写入，崩溃时 1 秒内落盘
+std::wstring DescribeExternalProcessAddress(HANDLE hProc, void* addr) {
+    if (!addr) return L"0x0";
+    std::wostringstream oss;
+    oss << L"0x" << std::hex << reinterpret_cast<uintptr_t>(addr) << std::dec;
+    if (!hProc) return oss.str();
+    HMODULE mods[256] = {};
+    DWORD needed = 0;
+    if (EnumProcessModules(hProc, mods, sizeof(mods), &needed)) {
+        DWORD count = std::min<DWORD>(needed / sizeof(HMODULE), ARRAYSIZE(mods));
+        uintptr_t target = reinterpret_cast<uintptr_t>(addr);
+        for (DWORD i = 0; i < count; ++i) {
+            MODULEINFO mi{};
+            if (GetModuleInformation(hProc, mods[i], &mi, sizeof(mi))) {
+                uintptr_t base = reinterpret_cast<uintptr_t>(mi.lpBaseOfDll);
+                if (target >= base && target < base + mi.SizeOfImage) {
+                    wchar_t modName[MAX_PATH] = {};
+                    if (GetModuleBaseNameW(hProc, mods[i], modName, MAX_PATH) > 0) {
+                        oss << L" (" << modName << L"+0x" << std::hex << (target - base) << std::dec << L")";
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return oss.str();
+}
+
+std::wstring CaptureExternalThreadRip(HANDLE hProc, DWORD tid) {
+    if (tid == 0) return L"(未知 TID)";
+    HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, tid);
+    if (!hThread) return L"(OpenThread 失败)";
+    void* ip = nullptr;
+    bool ok = false;
+    if (SuspendThread(hThread) != static_cast<DWORD>(-1)) {
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        if (GetThreadContext(hThread, &ctx)) {
+#if defined(_M_AMD64)
+            ip = reinterpret_cast<void*>(ctx.Rip);
+#elif defined(_M_ARM64)
+            ip = reinterpret_cast<void*>(ctx.Pc);
+#else
+            ip = reinterpret_cast<void*>(ctx.Eip);
+#endif
+            ok = true;
+        }
+        ResumeThread(hThread);
+    }
+    CloseHandle(hThread);
+    return ok ? DescribeExternalProcessAddress(hProc, ip) : L"(GetThreadContext 失败)";
+}
+
+std::wstring WriteExternalMiniDump(HANDLE hProc, DWORD pid, const wchar_t* prefix) {
+    HMODULE hDbg = LoadLibraryW(L"dbghelp.dll");
+    if (!hDbg) return L"";
+    using MiniDumpWriteDump_t = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, DWORD, void*, void*, void*);
+    auto pDump = reinterpret_cast<MiniDumpWriteDump_t>(GetProcAddress(hDbg, "MiniDumpWriteDump"));
+    std::wstring dmpPath;
+    if (pDump) {
+        dmpPath = GetLogsDir() + L"\\" + prefix + L"_" + GetTimestampForFile() + L".dmp";
+        HANDLE hFile = CreateFileW(dmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            if (!pDump(hProc, pid, hFile, 0, nullptr, nullptr, nullptr)) {
+                dmpPath.clear();
+            }
+            CloseHandle(hFile);
+        } else {
+            dmpPath.clear();
+        }
+    }
+    FreeLibrary(hDbg);
+    return dmpPath;
+}
+
+void AppendBreadcrumbDetails(std::wostringstream& oss, const SharedCrashBreadcrumb& c, uint64_t nowMs) {
+    uint64_t uiLag = (c.lastUiHeartbeatMs > 0 && nowMs >= c.lastUiHeartbeatMs) ? (nowMs - c.lastUiHeartbeatMs) : 0;
+    uint64_t phLag = (c.uiPhaseStartMs > 0 && nowMs >= c.uiPhaseStartMs) ? (nowMs - c.uiPhaseStartMs) : 0;
+    uint64_t bgLag = (c.bgLastTickMs > 0 && nowMs >= c.bgLastTickMs) ? (nowMs - c.bgLastTickMs) : 0;
+    uint64_t wdLag = (c.watchdogLastTickMs > 0 && nowMs >= c.watchdogLastTickMs) ? (nowMs - c.watchdogLastTickMs) : 0;
+
+    oss << L"[崩溃/卡顿前完整状态快照 (黑匣子共享内存)]\r\n"
+        << L"最后心跳时间:   " << (c.lastTime[0] ? c.lastTime : L"(无)") << L" | 运行时长: " << c.uptimeSec << L" 秒\r\n"
+        << L"进程内存与句柄: WorkingSet=" << FormatBytes(c.workingSetBytes)
+        << L" | Private=" << FormatBytes(c.privateBytes)
+        << L" | GDI=" << c.gdiObjCount << L" | USER=" << c.userObjCount << L"\r\n"
+        << L"视觉/异常状态:  state=" << VisualStateToCodeName(static_cast<AppVisualState>(c.visualState))
+        << L" | hasError=" << c.hasRecentError << L" | Win32Err=" << c.lastWin32Err << L"\r\n"
+        << L"空间条标志:     enabled=" << c.barEnabled << L", visible=" << c.barVisible
+        << L", settingsOpen=" << c.settingsOpen << L", modalDepth=" << c.uiModalDepth
+        << L", suspended=" << c.systemSuspended << L", uiLang=" << c.uiLang << L"\r\n"
+        << L"UI 主线程状态:  TID=" << c.uiThreadId
+        << L" | 心跳延迟=" << uiLag << L" ms"
+        << L" | 阶段=" << (c.uiActivePhase[0] ? c.uiActivePhase : L"(无)") << L" (" << phLag << L" ms)"
+        << L" | LastMsg=0x" << std::hex << c.uiLastMsg << std::dec << L"\r\n"
+        << L"后台数据线程:   TID=" << c.bgThreadId
+        << L" | 阶段=" << (c.bgActivePhase[0] ? c.bgActivePhase : L"(无)")
+        << L" | 距上次活跃=" << bgLag << L" ms\r\n"
+        << L"看门狗线程:     距上次心跳=" << wdLag << L" ms\r\n"
+        << L"窗口句柄快照:   Explorer=0x" << std::hex << c.targetExplorerHwnd
+        << L" | Tab=0x" << c.targetTabHwnd
+        << L" | Anchor=0x" << c.lastBarAnchorHwnd << std::dec << L"\r\n"
+        << L"当前目录路径:   " << (c.currentPath[0] ? c.currentPath : L"(无)") << L"\r\n"
+        << L"当前选中项:     " << (c.selectedPath[0] ? c.selectedPath : L"(无)") << L"\r\n"
+        << L"查询状态码:     " << c.queryState << L" | 目录大小: " << FormatBytes(c.dirTotalSize) << L"\r\n"
+        << L"卷引擎状态:     " << (c.volumeSummary[0] ? c.volumeSummary : L"(无)") << L"\r\n";
+    if (c.lastStallUiRip[0]) {
+        oss << L"最近卡顿 UI RIP: " << c.lastStallUiRip << L"\r\n";
+    }
+    oss << L"最后一条事件:   " << (c.lastEvent[0] ? c.lastEvent : L"(无)") << L"\r\n\r\n";
+
+    oss << L"[崩溃前最近事件时间线 (共享内存环形缓冲)]\r\n";
+    uint32_t total = c.ringWriteCount;
+    uint32_t count = std::min<uint32_t>(total, static_cast<uint32_t>(kShmEventRingCap));
+    uint32_t start = (total >= count) ? (total - count) : 0;
+    for (uint32_t i = start; i < total; ++i) {
+        const wchar_t* ev = c.eventRing[i % static_cast<uint32_t>(kShmEventRingCap)];
+        if (ev[0]) oss << L"  " << ev << L"\r\n";
+    }
+}
+
+// 进程外守护模式 (--crash-monitor <parentPid>)：平时 ~0% CPU、0 磁盘写入；主进程卡死 >= 12s 时抢先抓活体现场与 Dump，异常退出时输出完整黑匣子报告
 int RunCrashMonitorGuardian(DWORD parentPid) {
-    HANDLE hParent = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parentPid);
+    HANDLE hParent = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, parentPid);
+    if (!hParent) {
+        hParent = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parentPid);
+    }
     if (!hParent) return 0;
 
     std::wstring shmName = L"Local\\FolderSizeBar_State_" + std::to_wstring(parentPid);
@@ -2582,7 +2806,50 @@ int RunCrashMonitorGuardian(DWORD parentPid) {
         : nullptr;
 
     std::wstring cleanEvName = L"Local\\FolderSizeBar_CleanExit_" + std::to_wstring(parentPid);
-    WaitForSingleObject(hParent, INFINITE);
+    std::wstring preExitUiRip, preExitBgRip, preExitDumpPath;
+    bool hangCaptured = false;
+    uint64_t prevWaitMs = GetTickCount64();
+
+    while (true) {
+        DWORD wr = WaitForSingleObject(hParent, 3000);
+        if (wr == WAIT_OBJECT_0) break;
+        if (wr != WAIT_TIMEOUT) break;
+
+        uint64_t nowMs = GetTickCount64();
+        bool wakeJump = (nowMs > prevWaitMs && (nowMs - prevWaitMs) > 6000);
+        prevWaitMs = nowMs;
+        if (wakeJump || !pCrumb || pCrumb->version < 2) continue;
+
+        uint64_t lastHb = pCrumb->lastUiHeartbeatMs;
+        bool isStalled = (lastHb > 0 && nowMs > lastHb && (nowMs - lastHb) >= 12000 &&
+                          pCrumb->uiModalDepth == 0 && pCrumb->systemSuspended == 0);
+        if (isStalled && !hangCaptured) {
+            hangCaptured = true;
+            preExitUiRip = CaptureExternalThreadRip(hParent, pCrumb->uiThreadId);
+            preExitBgRip = CaptureExternalThreadRip(hParent, pCrumb->bgThreadId);
+            preExitDumpPath = WriteExternalMiniDump(hParent, parentPid, L"GuardianHangDump");
+
+            SharedCrashBreadcrumb snap = *pCrumb;
+            MEMORYSTATUSEX memStat{ sizeof(memStat) };
+            GlobalMemoryStatusEx(&memStat);
+            std::wostringstream hoss;
+            hoss << L"============================================================\r\n"
+                 << L"FolderSizeBar 进程外活体卡死捕获报告 (>= 12s)\r\n"
+                 << L"============================================================\r\n"
+                 << L"捕获时间:     " << GetTimestampReadable() << L"\r\n"
+                 << L"目标进程 PID: " << parentPid << L"\r\n"
+                 << L"操作系统:     " << GetWindowsVersionString() << L"\r\n"
+                 << L"系统内存占用: " << memStat.dwMemoryLoad << L"%\r\n"
+                 << L"活体 UI RIP:  " << preExitUiRip << L"\r\n"
+                 << L"活体 BG RIP:  " << preExitBgRip << L"\r\n"
+                 << L"活体 Dump:    " << (preExitDumpPath.empty() ? L"(未生成)" : preExitDumpPath) << L"\r\n\r\n";
+            AppendBreadcrumbDetails(hoss, snap, nowMs);
+            std::wstring hangPath = GetLogsDir() + L"\\GuardianHangReport_" + GetTimestampForFile() + L".txt";
+            WriteUtf8FileRaw(hangPath, hoss.str());
+        } else if (!isStalled) {
+            hangCaptured = false;
+        }
+    }
 
     DWORD exitCode = 0;
     GetExitCodeProcess(hParent, &exitCode);
@@ -2601,23 +2868,26 @@ int RunCrashMonitorGuardian(DWORD parentPid) {
 
         std::wostringstream oss;
         oss << L"============================================================\r\n"
-            << L"FolderSizeBar 崩溃守护报告\r\n"
+            << L"FolderSizeBar 崩溃守护报告 (完整黑匣子版)\r\n"
             << L"============================================================\r\n"
             << L"捕获时间:     " << GetTimestampReadable() << L"\r\n"
             << L"崩溃进程 PID: " << parentPid << L"\r\n"
             << L"进程退出码:   0x" << std::hex << exitCode << std::dec
             << L" (" << ExceptionCodeToName(exitCode) << L")\r\n"
             << L"操作系统:     " << GetWindowsVersionString() << L"\r\n"
-            << L"系统内存占用: " << memStat.dwMemoryLoad << L"%\r\n\r\n";
+            << L"系统内存占用: " << memStat.dwMemoryLoad << L"% ("
+            << FormatBytes(memStat.ullTotalPhys - memStat.ullAvailPhys) << L" / "
+            << FormatBytes(memStat.ullTotalPhys) << L")\r\n";
+        if (!preExitUiRip.empty() || !preExitDumpPath.empty()) {
+            oss << L"退出前捕获 UI RIP: " << (preExitUiRip.empty() ? L"(无)" : preExitUiRip) << L"\r\n"
+                << L"退出前捕获 BG RIP: " << (preExitBgRip.empty() ? L"(无)" : preExitBgRip) << L"\r\n"
+                << L"退出前活体 Dump:   " << (preExitDumpPath.empty() ? L"(无)" : preExitDumpPath) << L"\r\n";
+        }
+        oss << L"\r\n";
 
         if (pCrumb) {
-            oss << L"[崩溃前状态快照]\r\n"
-                << L"最后活跃时间: " << pCrumb->lastTime << L"\r\n"
-                << L"运行时长:     " << pCrumb->uptimeSec << L" 秒\r\n"
-                << L"当前目录:     " << (pCrumb->currentPath[0] ? pCrumb->currentPath : L"(无)") << L"\r\n"
-                << L"当前选中项:   " << (pCrumb->selectedPath[0] ? pCrumb->selectedPath : L"(无)") << L"\r\n"
-                << L"查询状态码:   " << pCrumb->queryState << L" | 目录大小: " << FormatBytes(pCrumb->dirTotalSize) << L"\r\n"
-                << L"最后事件:     " << (pCrumb->lastEvent[0] ? pCrumb->lastEvent : L"(无)") << L"\r\n";
+            SharedCrashBreadcrumb snap = *pCrumb;
+            AppendBreadcrumbDetails(oss, snap, GetTickCount64());
         }
         std::wstring reportPath = GetLogsDir() + L"\\CrashReport_Guardian_" + GetTimestampForFile() + L".txt";
         WriteUtf8FileRaw(reportPath, oss.str());
@@ -2664,6 +2934,7 @@ void WatchdogLoop() {
         if (!g_app.running.load()) break;
 
         uint64_t nowMs = GetTickCount64();
+        UpdateSharedBreadcrumbInRam(L"", true);
         // 检测休眠/现代待机时钟跳变，或 UI 正处于右键菜单/系统对话框等合法模态循环中，重置心跳避免误报红灯
         if (g_app.systemSuspended.load() ||
             g_app.uiModalDepth.load(std::memory_order_relaxed) > 0 ||
@@ -4393,16 +4664,21 @@ void BackgroundDataLoop() {
     uint64_t lastTotal = UINT64_MAX;
     size_t lastEntryCount = SIZE_MAX;
 
+    g_app.bgThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
     while (g_app.running.load()) {
+        g_app.bgActivePhase.store(L"IdleWait", std::memory_order_relaxed);
+        g_app.bgLastTickMs.store(GetTickCount64(), std::memory_order_relaxed);
         HWND expHwnd = g_app.targetExplorer.load();
         // 空闲时 INFINITE 挂起等待事件唤醒；资源管理器活跃时仅 1 秒低频保底刷新
         DWORD waitMs = (expHwnd && g_app.barEnabled.load()) ? (pendingDelayPath.empty() ? 1000 : 400) : INFINITE;
         WaitForSingleObject(g_app.wakeBgEvent, waitMs);
         if (!g_app.running.load()) break;
+        g_app.bgLastTickMs.store(GetTickCount64(), std::memory_order_relaxed);
 
         expHwnd = g_app.targetExplorer.load();
         HWND tabHwnd = g_app.targetTab.load();
         if (!expHwnd || !g_app.barEnabled.load()) continue;
+        g_app.bgActivePhase.store(L"QueryExplorerCOM", std::memory_order_relaxed);
 
         bool wantFile = true, wantFolder = false;
         {
@@ -4427,6 +4703,8 @@ void BackgroundDataLoop() {
         std::wstring path;
         SelectedItemDetails selItem{};
         bool hasPath = GetExplorerTabContext(pShellWindows, expHwnd, tabHwnd, wantFile, wantFolder, path, selItem);
+        g_app.bgActivePhase.store(L"QueryMftVolume", std::memory_order_relaxed);
+        g_app.bgLastTickMs.store(GetTickCount64(), std::memory_order_relaxed);
 
         if (selItem.valid && selItem.isDirectory) {
             uint64_t dirSz = 0;
