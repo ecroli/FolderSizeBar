@@ -34,6 +34,7 @@
 #include <uxtheme.h>
 #include <gdiplus.h>
 #include <psapi.h>
+#include <winnetwk.h>
 
 #include <algorithm>
 #include <array>
@@ -69,6 +70,7 @@
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "mpr.lib")
 
 namespace {
 
@@ -2003,7 +2005,18 @@ bool QuerySystemDarkModeRegistry() {
 bool IsExplorerWindow(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return false;
     wchar_t cls[64] = {};
-    return GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0 && _wcsicmp(cls, L"CabinetWClass") == 0;
+    if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) <= 0) return false;
+    return _wcsicmp(cls, L"CabinetWClass") == 0 || _wcsicmp(cls, L"ExploreWClass") == 0;
+}
+
+HWND ResolveExplorerRootWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return nullptr;
+    if (IsExplorerWindow(hwnd)) return hwnd;
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (root && IsExplorerWindow(root)) return root;
+    HWND owner = GetWindow(root ? root : hwnd, GW_OWNER);
+    if (owner && IsExplorerWindow(owner)) return owner;
+    return nullptr;
 }
 
 HWND GetActiveExplorerTabHwnd(HWND explorerHwnd) {
@@ -2295,6 +2308,7 @@ struct AppState {
     std::wstring          leftFullTooltip;
     std::wstring          lastTooltipText;
     std::atomic<bool>     nonNtfsScanBusy{ false };
+    std::atomic<uint64_t> nonNtfsScanGen{ 0 };
     std::wstring          lastNonNtfsPath;
     std::atomic<int>      extDelayRemainSec{ 0 };
     UserSettings          settingsBeforeEdit{};
@@ -3627,14 +3641,24 @@ void ReloadSubdirPopupData(const std::wstring& dirPath, int viewMode) {
     pop.totalSize  = 0;
     pop.hoveredRow = -1;
 
+    int qRes = 2;
     if (pop.viewMode == 0) {
-        g_app.volumes.QueryTop(dirPath, pop.totalSize, pop.entries, 14);
+        qRes = g_app.volumes.QueryTop(dirPath, pop.totalSize, pop.entries, 14);
     } else if (pop.viewMode == 1) {
-        g_app.volumes.QueryTypeBreakdown(dirPath, pop.totalSize, pop.entries, true, 14);
+        qRes = g_app.volumes.QueryTypeBreakdown(dirPath, pop.totalSize, pop.entries, true, 14);
     } else if (pop.viewMode == 2) {
-        g_app.volumes.QueryTypeBreakdown(dirPath, pop.totalSize, pop.entries, false, 14);
+        qRes = g_app.volumes.QueryTypeBreakdown(dirPath, pop.totalSize, pop.entries, false, 14);
     } else {
-        g_app.volumes.QueryTopFiles(dirPath, pop.totalSize, pop.entries, 14);
+        qRes = g_app.volumes.QueryTopFiles(dirPath, pop.totalSize, pop.entries, 14);
+    }
+    if (qRes != 0 && pop.viewMode == 0) {
+        std::lock_guard lock(g_app.dataMutex);
+        if (_wcsicmp(g_app.lastNonNtfsPath.c_str(), dirPath.c_str()) == 0 &&
+            g_app.sharedData.queryState == 0) {
+            pop.totalSize = g_app.sharedData.dirTotalSize;
+            pop.entries   = g_app.sharedData.entries;
+            if (pop.entries.size() > 14) pop.entries.resize(14);
+        }
     }
 
     pop.crumbs.clear();
@@ -4124,22 +4148,101 @@ void ShowNativeShellContextMenu(HWND owner, const std::wstring& fullPath, POINT 
     CoTaskMemFree(pidlFull);
 }
 
+std::wstring ResolveAccessibleScanPath(const std::wstring& dirPath) {
+    if (dirPath.empty()) return dirPath;
+    DWORD attr = GetFileAttributesW(dirPath.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES) return dirPath;
+
+    // UAC 管理员提权会话下，映射网络盘（如 Z:\）可能被拆分令牌隔离而无法直接通过盘符访问；
+    // 自动通过 WNetGetConnectionW 与 HKCU\Network\<盘符>\RemotePath 解析为真实 UNC 路径 \\server\share\...
+    if (dirPath.size() >= 2 && dirPath[1] == L':' && std::iswalpha(dirPath[0])) {
+        wchar_t drv = static_cast<wchar_t>(std::towupper(dirPath[0]));
+        wchar_t localName[4] = { drv, L':', L'\0', L'\0' };
+        std::wstring remoteRoot;
+
+        wchar_t uncBuf[1024] = {};
+        DWORD uncLen = ARRAYSIZE(uncBuf);
+        if (WNetGetConnectionW(localName, uncBuf, &uncLen) == NO_ERROR && uncBuf[0] == L'\\') {
+            remoteRoot = uncBuf;
+        }
+        if (remoteRoot.empty()) {
+            std::wstring regPath = std::wstring(L"Network\\") + drv;
+            HKEY hKey = nullptr;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, regPath.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+                wchar_t valBuf[1024] = {};
+                DWORD valBytes = sizeof(valBuf);
+                DWORD valType = 0;
+                if (RegQueryValueExW(hKey, L"RemotePath", nullptr, &valType, reinterpret_cast<LPBYTE>(valBuf), &valBytes) == ERROR_SUCCESS &&
+                    (valType == REG_SZ || valType == REG_EXPAND_SZ) && valBuf[0] == L'\\') {
+                    remoteRoot = valBuf;
+                }
+                RegCloseKey(hKey);
+            }
+        }
+        if (!remoteRoot.empty()) {
+            while (!remoteRoot.empty() && remoteRoot.back() == L'\\') remoteRoot.pop_back();
+            std::wstring tail = (dirPath.size() > 2) ? dirPath.substr(2) : L"";
+            if (tail.empty()) tail = L"\\";
+            else if (tail.front() != L'\\') tail.insert(tail.begin(), L'\\');
+            std::wstring candidate = remoteRoot + tail;
+            if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return candidate;
+            }
+        }
+    }
+    return dirPath;
+}
+
 void RunNonNtfsOnDemandScan(const std::wstring& dirPath) {
-    if (dirPath.empty() || g_app.nonNtfsScanBusy.exchange(true)) return;
-    std::thread([dirPath]() {
+    if (dirPath.empty()) return;
+    uint64_t myGen = g_app.nonNtfsScanGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    g_app.nonNtfsScanBusy.store(true, std::memory_order_release);
+
+    bool ignHidden = false, ignSys = false;
+    {
+        std::shared_lock lock(g_app.settingsMutex);
+        ignHidden = g_app.settings.ignoreHiddenItems;
+        ignSys    = g_app.settings.ignoreSystemItems;
+    }
+
+    std::thread([dirPath, myGen, ignHidden, ignSys]() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        std::wstring pattern = dirPath;
-        if (pattern.back() != L'\\') pattern.push_back(L'\\');
-        pattern += L"*";
+        auto isCancelled = [&]() {
+            return !g_app.running.load(std::memory_order_relaxed) ||
+                   g_app.nonNtfsScanGen.load(std::memory_order_acquire) != myGen;
+        };
+
+        std::wstring scanRoot = ResolveAccessibleScanPath(dirPath);
+        if (!scanRoot.empty() && scanRoot.back() == L'\\' && scanRoot.size() > 3 && !(scanRoot[0] == L'\\' && scanRoot[1] == L'\\')) {
+            scanRoot.pop_back();
+        }
+
+        auto makePattern = [](const std::wstring& base) -> std::wstring {
+            std::wstring p = base;
+            if (!p.empty() && p.back() != L'\\') p.push_back(L'\\');
+            p += L"*";
+            return p;
+        };
 
         std::vector<fsbar::engine::ChildEntry> items;
         uint64_t total = 0;
+        DWORD rootErr = 0;
+
         WIN32_FIND_DATAW fd{};
-        HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
-        if (hFind != INVALID_HANDLE_VALUE) {
-            int guard = 0;
+        std::wstring rootPat = makePattern(scanRoot);
+        HANDLE hFind = FindFirstFileExW(rootPat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (hFind == INVALID_HANDLE_VALUE) {
+            hFind = FindFirstFileW(rootPat.c_str(), &fd);
+        }
+        if (hFind == INVALID_HANDLE_VALUE) {
+            rootErr = GetLastError();
+        } else {
+            int topGuard = 0;
             do {
+                if (isCancelled()) break;
                 if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                if (ignHidden && (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN)) continue;
+                if (ignSys && (fd.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM)) continue;
                 bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 uint64_t sz = 0;
                 if (!isDir) {
@@ -4147,31 +4250,122 @@ void RunNonNtfsOnDemandScan(const std::wstring& dirPath) {
                     total += sz;
                 }
                 items.push_back({ fd.cFileName, sz, isDir, 0.0f });
-            } while (FindNextFileW(hFind, &fd) && guard++ < 4000);
+            } while (FindNextFileW(hFind, &fd) && ++topGuard < 4000);
             FindClose(hFind);
         }
-        for (auto& it : items) {
-            it.ratio = (total > 0) ? static_cast<float>(static_cast<double>(it.size) / static_cast<double>(total)) : 0.0f;
-        }
-        std::sort(items.begin(), items.end(), [](const fsbar::engine::ChildEntry& a, const fsbar::engine::ChildEntry& b) {
-            if (a.size != b.size) return a.size > b.size;
-            return a.name < b.name;
-        });
-        if (items.size() > 16) items.resize(16);
 
-        {
-            std::lock_guard lock(g_app.dataMutex);
-            g_app.lastNonNtfsPath         = dirPath;
-            g_app.sharedData.currentPath  = dirPath;
-            g_app.sharedData.dirTotalSize = total;
-            g_app.sharedData.entries      = std::move(items);
-            g_app.sharedData.queryState   = 0;
+        if (isCancelled()) return;
+
+        if (rootErr != 0) {
+            PushDiagCode(L"NET_SCAN_FAIL", static_cast<int>(rootErr),
+                         L"Cannot enumerate directory: " + scanRoot);
+            if (g_app.nonNtfsScanGen.load(std::memory_order_acquire) == myGen) {
+                g_app.nonNtfsScanBusy.store(false, std::memory_order_release);
+                if (g_app.hwndBar && IsWindow(g_app.hwndBar)) {
+                    PostMessageW(g_app.hwndBar, WM_APP_STATE_SYNC, 0, static_cast<LPARAM>(rootErr));
+                }
+            }
+            return;
         }
-        g_app.nonNtfsScanBusy.store(false);
-        if (g_app.hwndBar && IsWindow(g_app.hwndBar)) {
-            PostMessageW(g_app.hwndBar, WM_APP_DATA_READY, 0, 0);
-            PostMessageW(g_app.hwndBar, WM_APP_STATE_SYNC, 1, 0);
+
+        auto publishSnapshot = [&](bool isFinal) {
+            if (isCancelled()) return;
+            std::vector<fsbar::engine::ChildEntry> snapItems = items;
+            for (auto& it : snapItems) {
+                it.ratio = (total > 0) ? static_cast<float>(static_cast<double>(it.size) / static_cast<double>(total)) : 0.0f;
+            }
+            std::sort(snapItems.begin(), snapItems.end(), [](const fsbar::engine::ChildEntry& a, const fsbar::engine::ChildEntry& b) {
+                if (a.size != b.size) return a.size > b.size;
+                return a.name < b.name;
+            });
+            if (snapItems.size() > 16) snapItems.resize(16);
+
+            {
+                std::lock_guard lock(g_app.dataMutex);
+                g_app.lastNonNtfsPath         = dirPath;
+                g_app.sharedData.currentPath  = dirPath;
+                g_app.sharedData.dirTotalSize = total;
+                g_app.sharedData.entries      = std::move(snapItems);
+                g_app.sharedData.queryState   = 0;
+            }
+            if (g_app.hwndBar && IsWindow(g_app.hwndBar)) {
+                PostMessageW(g_app.hwndBar, WM_APP_DATA_READY, 0, 0);
+                if (isFinal) PostMessageW(g_app.hwndBar, WM_APP_STATE_SYNC, 1, 0);
+            }
+        };
+
+        // 迭代深度优先递归统计每个一级子目录的真实大小（跳过重解析点/符号链接，带总量与时间安全上限）
+        constexpr size_t   kMaxEntriesBudget = 250000;
+        constexpr uint64_t kMaxElapsedMs     = 20000;
+        uint64_t scanStartMs  = GetTickCount64();
+        uint64_t lastPublishMs = scanStartMs;
+        size_t   visitedEntries = items.size();
+
+        for (auto& topItem : items) {
+            if (isCancelled()) return;
+            if (!topItem.isDirectory) continue;
+            if (visitedEntries >= kMaxEntriesBudget || (GetTickCount64() - scanStartMs) >= kMaxElapsedMs) break;
+
+            std::wstring subRoot = scanRoot;
+            if (!subRoot.empty() && subRoot.back() != L'\\') subRoot.push_back(L'\\');
+            subRoot += topItem.name;
+
+            DWORD subAttr = GetFileAttributesW(subRoot.c_str());
+            if (subAttr != INVALID_FILE_ATTRIBUTES && (subAttr & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+
+            std::vector<std::wstring> dirStack;
+            dirStack.reserve(64);
+            dirStack.push_back(std::move(subRoot));
+
+            uint64_t subTotal = 0;
+            while (!dirStack.empty()) {
+                if (isCancelled()) return;
+                if (visitedEntries >= kMaxEntriesBudget || (GetTickCount64() - scanStartMs) >= kMaxElapsedMs) break;
+
+                std::wstring curDir = std::move(dirStack.back());
+                dirStack.pop_back();
+
+                WIN32_FIND_DATAW sfd{};
+                std::wstring pat = makePattern(curDir);
+                HANDLE hs = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &sfd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+                if (hs == INVALID_HANDLE_VALUE) continue;
+
+                do {
+                    if (wcscmp(sfd.cFileName, L".") == 0 || wcscmp(sfd.cFileName, L"..") == 0) continue;
+                    if (++visitedEntries >= kMaxEntriesBudget) break;
+                    if (ignHidden && (sfd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN)) continue;
+                    if (ignSys && (sfd.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM)) continue;
+
+                    if (sfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                        if ((sfd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && dirStack.size() < 4096) {
+                            std::wstring child = curDir;
+                            if (!child.empty() && child.back() != L'\\') child.push_back(L'\\');
+                            child += sfd.cFileName;
+                            dirStack.push_back(std::move(child));
+                        }
+                    } else {
+                        uint64_t fsz = (static_cast<uint64_t>(sfd.nFileSizeHigh) << 32) | sfd.nFileSizeLow;
+                        subTotal += fsz;
+                    }
+                } while (FindNextFileW(hs, &sfd));
+                FindClose(hs);
+            }
+
+            topItem.size = subTotal;
+            total += subTotal;
+
+            uint64_t nowMs = GetTickCount64();
+            if (nowMs - lastPublishMs >= 700) {
+                lastPublishMs = nowMs;
+                publishSnapshot(false);
+            }
         }
+
+        if (isCancelled()) return;
+        if (g_app.nonNtfsScanGen.load(std::memory_order_acquire) == myGen) {
+            g_app.nonNtfsScanBusy.store(false, std::memory_order_release);
+        }
+        publishSnapshot(true);
     }).detach();
 }
 
@@ -4305,10 +4499,11 @@ void SetTabWatchTimerState(bool active) {
 void HideBarImmediate() {
     g_guideBubble.Hide();
     if (g_app.hwndBar) KillTimer(g_app.hwndBar, kTimerGuideBarId);
-    if (g_app.barVisible && g_app.hwndBar) {
+    if (g_app.hwndBar && (g_app.barVisible || IsWindowVisible(g_app.hwndBar))) {
         ShowWindow(g_app.hwndBar, SW_HIDE);
-        g_app.barVisible = false;
     }
+    g_app.barVisible = false;
+    g_app.lastBarAnchorHwnd = nullptr;
     g_app.barBackBuffer.Release();
     SetTabWatchTimerState(false);
     SyncVisualStateAndTrayIcon();
@@ -4489,8 +4684,9 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
         ignRules = g_app.settings.ignoredPaths;
     }
 
-    // 若当前路径命中忽略目录规则（且不在设置前台预览态），自动隐藏空间条
-    if (!settingsInFg && !g_app.uiData.currentPath.empty() && IsPathIgnored(g_app.uiData.currentPath, ignRules)) {
+    // 若当前路径命中忽略目录规则（且不在设置前台预览态，且属于同一资源管理器窗口的实时路径），自动隐藏空间条
+    if (!settingsInFg && explorerHwnd && explorerHwnd == g_app.lastBarAnchorHwnd &&
+        !g_app.uiData.currentPath.empty() && IsPathIgnored(g_app.uiData.currentPath, ignRules)) {
         HideBarImmediate();
         return;
     }
@@ -4613,13 +4809,16 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
             newRc.left, newRc.top, barW, barH,
             swpFlags
         );
-        // 兜底校验：若目标 insertAfter 未能将空间条提升至宿主上方（或仍不可见），直接提升至 HWND_TOP
+        // 兜底校验：后台进程长时间待机后，Windows 前台锁机制会忽略非前台进程的 HWND_TOP；
+        // 使用瞬时 TOPMOST -> NOTOPMOST 原子置顶法，确保空间条 100% 浮现到资源管理器上方且不抢占常驻置顶层
         if (!IsWindowVisible(g_app.hwndBar) || !IsBarAboveAnchor(anchorHwnd)) {
-            SetWindowPos(
-                g_app.hwndBar, anchorTopmost ? HWND_TOPMOST : HWND_TOP,
-                newRc.left, newRc.top, barW, barH,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW
-            );
+            ShowWindow(g_app.hwndBar, SW_SHOWNOACTIVATE);
+            if (anchorTopmost) {
+                SetWindowPos(g_app.hwndBar, HWND_TOPMOST, newRc.left, newRc.top, barW, barH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            } else {
+                SetWindowPos(g_app.hwndBar, HWND_TOPMOST,   newRc.left, newRc.top, barW, barH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                SetWindowPos(g_app.hwndBar, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
             ApplyBarOpacity();
         }
         g_app.lastBarRect = newRc;
@@ -4628,6 +4827,7 @@ void SyncBarPositionImmediate(HWND explorerHwnd, bool forceRepaint = false) {
         SetTabWatchTimerState(g_app.barVisible);
         if (sizeChanged || forceRepaint || !wasVisible || zNeedsFix) {
             InvalidateRect(g_app.hwndBar, nullptr, FALSE);
+            if (!wasVisible) UpdateWindow(g_app.hwndBar);
         }
     }
 }
@@ -4653,8 +4853,8 @@ void CheckActiveExplorerAndTabOnUiThread() {
             return;
         }
         explorerHwnd = g_app.targetExplorer.load();
-    } else if (IsExplorerWindow(fg)) {
-        explorerHwnd = fg;
+    } else if (HWND fgExp = ResolveExplorerRootWindow(fg)) {
+        explorerHwnd = fgExp;
     }
 
     if (!explorerHwnd || !IsWindow(explorerHwnd) || IsIconic(explorerHwnd)) {
@@ -4739,7 +4939,7 @@ void CALLBACK WinEventProc(
                 g_app.lastWakeTickMs.store(now);
                 SetEvent(g_app.wakeBgEvent);
             }
-        } else if (event == EVENT_OBJECT_FOCUS && hwnd && IsExplorerWindow(GetAncestor(hwnd, GA_ROOT))) {
+        } else if ((event == EVENT_OBJECT_FOCUS || event == EVENT_OBJECT_SHOW) && hwnd && ResolveExplorerRootWindow(hwnd)) {
             CheckActiveExplorerAndTabOnUiThread();
         }
     }
@@ -7186,6 +7386,8 @@ void OpenSettingsWindow() {
         wc.lpfnWndProc = SettingsWndProc;
         wc.hInstance = g_app.hInstance;
         wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hIcon   = LoadIconW(g_app.hInstance, MAKEINTRESOURCEW(1));
+        wc.hIconSm = LoadIconW(g_app.hInstance, MAKEINTRESOURCEW(1));
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = L"FolderSizeBarSettingsClassV24";
         RegisterClassExW(&wc);
@@ -7233,7 +7435,13 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (s_msgTaskbarCreated != 0 && msg == s_msgTaskbarCreated) {
         Shell_NotifyIconW(NIM_ADD, &g_app.nid);
         RefreshTrayIconForState(ComputeCurrentVisualState(g_app.settings, g_app.uiData), true);
-        PushDiagCode(L"TRAY_RESTORED", 1, L"TaskbarCreated received; tray icon re-added");
+        DWORD hookFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        if (!g_app.hookLocation)   g_app.hookLocation   = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, WinEventProc, 0, 0, hookFlags);
+        if (!g_app.hookForeground) g_app.hookForeground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEventProc, 0, 0, hookFlags);
+        if (!g_app.hookTabSelect)  g_app.hookTabSelect  = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE, nullptr, WinEventProc, 0, 0, hookFlags);
+        g_app.lastBarAnchorHwnd = nullptr;
+        CheckActiveExplorerAndTabOnUiThread();
+        PushDiagCode(L"TRAY_RESTORED", 1, L"TaskbarCreated received; tray icon & hooks restored");
         return 0;
     }
     switch (msg) {
@@ -7343,7 +7551,10 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_DWMCOMPOSITIONCHANGED:
+        case WM_DISPLAYCHANGE:
+            g_app.lastBarAnchorHwnd = nullptr;
             ApplyBarOpacity();
+            CheckActiveExplorerAndTabOnUiThread();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 
@@ -7418,7 +7629,8 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_app.lastUiHeartbeatMs.store(GetTickCount64());
                 if (g_app.barEnabled.load()) {
                     HWND fgNow = GetForegroundWindow();
-                    bool shouldShow = IsExplorerWindow(fgNow) ||
+                    HWND fgExp = ResolveExplorerRootWindow(fgNow);
+                    bool shouldShow = (fgExp != nullptr) ||
                         (g_app.hwndSettings && IsWindowVisible(g_app.hwndSettings) && !IsIconic(g_app.hwndSettings) && IsOwnAppWindowOrOwnedDialog(fgNow));
                     bool alphaLow = false;
                     BYTE curAlpha = 255;
@@ -7427,19 +7639,19 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         alphaLow = true;
                     }
                     bool geoOff = false;
-                    if (IsExplorerWindow(fgNow) && IsWindowVisible(hwnd)) {
+                    if (fgExp && IsWindowVisible(hwnd)) {
                         RECT bRc{}, eRc{};
-                        if (GetWindowRect(hwnd, &bRc) && GetWindowRect(fgNow, &eRc)) {
+                        if (GetWindowRect(hwnd, &bRc) && GetWindowRect(fgExp, &eRc)) {
                             if (bRc.right <= eRc.left || bRc.left >= eRc.right || std::abs(bRc.bottom - eRc.bottom) > 64) {
                                 geoOff = true;
                             }
                         }
                     }
-                    if (shouldShow && (!g_app.barVisible || !IsWindowVisible(hwnd) || alphaLow || geoOff || (IsExplorerWindow(fgNow) && !IsBarAboveAnchor(fgNow)))) {
+                    if (shouldShow && (!g_app.barVisible || !IsWindowVisible(hwnd) || alphaLow || geoOff || (fgExp && (!IsBarAboveAnchor(fgExp) || g_app.targetExplorer.load() != fgExp)))) {
                         PushDiagCode(L"BAR_SELF_HEAL", 1, L"Heartbeat restored missing, occluded, or drifted bar");
                         ApplyBarOpacity();
                         CheckActiveExplorerAndTabOnUiThread();
-                        SyncBarPositionImmediate(IsExplorerWindow(fgNow) ? fgNow : g_app.targetExplorer.load(), true);
+                        SyncBarPositionImmediate(fgExp ? fgExp : g_app.targetExplorer.load(), true);
                     }
                 }
                 SyncVisualStateAndTrayIcon();
@@ -7732,10 +7944,30 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_app.barEnabled.store(!g_app.barEnabled.load());
                 CheckActiveExplorerAndTabOnUiThread();
             } else if (LOWORD(wParam) == kMenuRefreshDrive) {
-                if (!g_app.uiData.currentPath.empty() && g_app.uiData.currentPath.size() >= 2 && g_app.uiData.currentPath[1] == L':') {
-                    wchar_t drv = g_app.uiData.currentPath[0];
-                    PushDiagCode(L"VOL_REFRESH_REQ", static_cast<int>(drv), std::wstring(1, drv) + L":\\ async refresh requested");
-                    g_app.volumes.RefreshDrive(drv);
+                const std::wstring curP = g_app.uiData.currentPath;
+                if (!curP.empty()) {
+                    bool didNtfs = false;
+                    if (curP.size() >= 2 && curP[1] == L':' && std::iswalpha(curP[0])) {
+                        wchar_t drv = static_cast<wchar_t>(std::towupper(curP[0]));
+                        std::wstring root = std::wstring(1, drv) + L":\\";
+                        UINT dt = GetDriveTypeW(root.c_str());
+                        wchar_t fsName[32] = {};
+                        if ((dt == DRIVE_FIXED || dt == DRIVE_REMOVABLE) &&
+                            GetVolumeInformationW(root.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fsName, 32) &&
+                            _wcsicmp(fsName, L"NTFS") == 0) {
+                            PushDiagCode(L"VOL_REFRESH_REQ", static_cast<int>(drv), std::wstring(1, drv) + L":\\ async refresh requested");
+                            g_app.volumes.RefreshDrive(drv);
+                            didNtfs = true;
+                        }
+                    }
+                    if (!didNtfs) {
+                        {
+                            std::lock_guard lock(g_app.dataMutex);
+                            g_app.lastNonNtfsPath.clear();
+                        }
+                        PushDiagCode(L"NET_REFRESH_REQ", 0, L"Manual menu refresh triggered network/non-NTFS scan");
+                        RunNonNtfsOnDemandScan(curP);
+                    }
                     SyncVisualStateAndTrayIcon(true);
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
@@ -7836,6 +8068,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = BarWndProc;
     wc.hInstance = hInstance;
+    wc.hIcon   = LoadIconW(hInstance, MAKEINTRESOURCEW(1));
+    wc.hIconSm = LoadIconW(hInstance, MAKEINTRESOURCEW(1));
     wc.hCursor = LoadCursorW(nullptr, IDC_HAND);
     wc.lpszClassName = L"FolderSizeBarOverlayClass";
     RegisterClassExW(&wc);
@@ -7898,7 +8132,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_app.hookTabSelect  = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE, nullptr, WinEventProc, 0, 0, hookFlags);
 
     RegisterHotKey(g_app.hwndBar, kHotkeyToggleBarId, MOD_ALT | MOD_SHIFT, 'S');
-    SetTimer(g_app.hwndBar, kTimerHeartbeatId, 1500, nullptr);
+    SetTimer(g_app.hwndBar, kTimerHeartbeatId, 500, nullptr);
     CheckActiveExplorerAndTabOnUiThread();
 
     MSG msg{};
