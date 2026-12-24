@@ -221,6 +221,10 @@ constexpr int  IDC_EDIT_QMENU_SCALE  = 3077;
 constexpr int  IDC_COMBO_POPUP_SIZE  = 3078;
 constexpr int  IDC_EDIT_POPUP_SCALE  = 3079;
 constexpr int  IDC_EDIT_GUIDE_DUR    = 3080;
+constexpr int  IDC_COMBO_NET_PROFILE = 3081;
+constexpr int  IDC_EDIT_NET_DEPTH    = 3082;
+constexpr int  IDC_EDIT_NET_SEC      = 3083;
+constexpr int  IDC_EDIT_NET_CACHE    = 3084;
 constexpr int  IDC_LBL_QMENU_SIZE    = 3248;
 constexpr int  IDC_LBL_GUIDE_PCT     = 3249;
 constexpr int  IDC_LBL_QMENU_PCT     = 3250;
@@ -228,6 +232,10 @@ constexpr int  IDC_LBL_POPUP_SIZE    = 3251;
 constexpr int  IDC_LBL_POPUP_PCT     = 3252;
 constexpr int  IDC_LBL_GUIDE_DUR     = 3253;
 constexpr int  IDC_LBL_GUIDE_SEC     = 3254;
+constexpr int  IDC_LBL_NET_PROFILE   = 3255;
+constexpr int  IDC_LBL_NET_DEPTH     = 3256;
+constexpr int  IDC_LBL_NET_SEC       = 3257;
+constexpr int  IDC_LBL_NET_CACHE     = 3258;
 constexpr UINT_PTR kTimerGuideBarId      = 5;
 constexpr UINT_PTR kTimerHideGraceId     = 6;
 constexpr UINT_PTR kTimerSettingsGuideId = 101;
@@ -296,6 +304,8 @@ enum class UiStr : int {
     BarExtManual, BarExtDelay, BarExtDelayTail, BarExtDisabled, MsgAutoStartFail,
     LblQuickMenuSize, MenuSizeXL,
     LblPopupSize, LblGuideDur, LblGuideSecHint,
+    LblNetProfile, NetProfLight, NetProfBalanced, NetProfDeep, NetProfCustom,
+    LblNetDepth, LblNetSec, LblNetCache,
     Count
 };
 
@@ -556,6 +566,14 @@ static const wchar_t* kUiTable[][kUiLangCount] = {
     { L"Ratio View:", L"占比视图:", L"佔比檢視:", L"割合ビュー:", L"비율 보기:", L"Vista ratio:" },
     { L"Bubble Time:", L"泡泡时长:", L"泡泡時長:", L"バブル時間:", L"버블 시간:", L"Duración:" },
     { L"s (0=hover)", L"秒 (0=悬停常驻)", L"秒 (0=懸停常駐)", L"秒 (0=ホバー中)", L"초 (0=호버 유지)", L"s (0=al pasar)" },
+    { L"Server Scan:", L"服务器扫描:", L"伺服器掃描:", L"サーバー走査:", L"서버 스캔:", L"Escaneo srv:" },
+    { L"Ultra-Light (Safe)", L"极轻护服 (推荐)", L"極輕護服 (推薦)", L"超軽量 (安全)", L"초경량 (안전)", L"Ultraligero (Seguro)" },
+    { L"Balanced", L"均衡估算", L"均衡估算", L"バランス", L"균형", L"Equilibrado" },
+    { L"Deep (Thorough)", L"深度精确", L"深度精確", L"詳細スキャン", L"정밀 스캔", L"Profundo" },
+    { L"Custom", L"自定义", L"自訂", L"カスタム", L"사용자 지정", L"Personalizado" },
+    { L"Depth", L"层", L"層", L"階層", L"깊이", L"Niv" },
+    { L"s", L"秒", L"秒", L"秒", L"초", L"s" },
+    { L"m cache", L"分缓", L"分快取", L"分保持", L"분캐시", L"m cach" },
 };
 static_assert(std::size(kUiTable) == static_cast<size_t>(UiStr::Count), "UiStr / kUiTable mismatch");
 
@@ -697,6 +715,10 @@ struct UserSettings {
     int          guideBubbleDurationSec = 6;    // 0..60 (秒) 引导泡泡自动隐藏时长（0=悬停常驻）
     int          quickMenuScale         = 100;  // 70..200 (%) 自定义右键快捷菜单大小
     int          subdirPopupScale       = 100;  // 70..200 (%) 自定义目录占比视图弹窗大小
+    int          netScanProfile         = 0;    // 0=极轻护服(默认), 1=均衡, 2=深度精确, 3=自定义
+    int          netScanMaxDepth        = 2;    // 1..32 层，限制服务器盘最大递归深度
+    int          netScanMaxSec          = 5;    // 2..60 秒，限制单次服务器扫描最大耗时
+    int          netScanCacheMin        = 10;   // 0..120 分钟，同一服务器目录缓存复用时长
     int          externalRefreshMode    = 1;    // 0=自动刷新, 1=延迟刷新, 2=手动点击刷新, 3=禁用外部扫描
     int          externalRefreshDelaySec= 3;    // 延迟刷新等待秒数 (1..60)
 
@@ -949,6 +971,10 @@ UserSettings LoadUserSettingsFrom(const std::wstring& ini) {
     s.guideBubbleDurationSec = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"GuideBubbleDurationSec", 6, ini.c_str())), 0, 60);
     s.quickMenuScale         = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"QuickMenuScale", 100, ini.c_str())), 70, 200);
     s.subdirPopupScale       = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"SubdirPopupScale", 100, ini.c_str())), 70, 200);
+    s.netScanProfile         = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"NetScanProfile", 0, ini.c_str())), 0, 3);
+    s.netScanMaxDepth        = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"NetScanMaxDepth", 2, ini.c_str())), 1, 32);
+    s.netScanMaxSec          = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"NetScanMaxSec", 5, ini.c_str())), 2, 60);
+    s.netScanCacheMin        = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"NetScanCacheMin", 10, ini.c_str())), 0, 120);
     s.externalRefreshMode    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"ExternalRefreshMode", 1, ini.c_str())), 0, 3);
     s.externalRefreshDelaySec= std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"ExternalRefreshDelaySec", 3, ini.c_str())), 1, 60);
     s.leftClickMode     = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"LeftClickModeV2", 0, ini.c_str())), 0, 6);
@@ -1020,6 +1046,10 @@ void SaveUserSettingsTo(const UserSettings& s, const std::wstring& ini) {
     WritePrivateProfileStringW(L"General", L"GuideBubbleDurationSec", std::to_wstring(s.guideBubbleDurationSec).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"QuickMenuScale", std::to_wstring(s.quickMenuScale).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"SubdirPopupScale", std::to_wstring(s.subdirPopupScale).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"General", L"NetScanProfile", std::to_wstring(s.netScanProfile).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"General", L"NetScanMaxDepth", std::to_wstring(s.netScanMaxDepth).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"General", L"NetScanMaxSec", std::to_wstring(s.netScanMaxSec).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"General", L"NetScanCacheMin", std::to_wstring(s.netScanCacheMin).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"ExternalRefreshMode", std::to_wstring(s.externalRefreshMode).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"ExternalRefreshDelaySec", std::to_wstring(s.externalRefreshDelaySec).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"LeftClickModeV2", std::to_wstring(s.leftClickMode).c_str(), ini.c_str());
@@ -2216,8 +2246,17 @@ struct DirDataSnapshot {
     std::wstring                           currentPath;
     uint64_t                               dirTotalSize = 0;
     int                                    queryState   = 2;
+    bool                                   isApprox     = false;
     std::vector<fsbar::engine::ChildEntry> entries;
     SelectedItemDetails                    selectedItem;
+};
+
+struct NetScanCacheEntry {
+    std::wstring                           path;
+    uint64_t                               totalSize  = 0;
+    std::vector<fsbar::engine::ChildEntry> entries;
+    bool                                   isApprox   = false;
+    uint64_t                               cachedAtMs = 0;
 };
 
 struct BreadcrumbItem {
@@ -2310,6 +2349,7 @@ struct AppState {
     std::atomic<bool>     nonNtfsScanBusy{ false };
     std::atomic<uint64_t> nonNtfsScanGen{ 0 };
     std::wstring          lastNonNtfsPath;
+    std::vector<NetScanCacheEntry> netScanCache;
     std::atomic<int>      extDelayRemainSec{ 0 };
     UserSettings          settingsBeforeEdit{};
     bool                  populatingSettings = false;
@@ -4193,19 +4233,38 @@ std::wstring ResolveAccessibleScanPath(const std::wstring& dirPath) {
     return dirPath;
 }
 
+void InvalidateNetScanCacheForPath(const std::wstring& dirPath) {
+    std::lock_guard lock(g_app.dataMutex);
+    if (_wcsicmp(g_app.lastNonNtfsPath.c_str(), dirPath.c_str()) == 0) {
+        g_app.lastNonNtfsPath.clear();
+    }
+    auto& cache = g_app.netScanCache;
+    cache.erase(std::remove_if(cache.begin(), cache.end(), [&](const NetScanCacheEntry& e) {
+        return _wcsicmp(e.path.c_str(), dirPath.c_str()) == 0;
+    }), cache.end());
+}
+
 void RunNonNtfsOnDemandScan(const std::wstring& dirPath) {
     if (dirPath.empty()) return;
     uint64_t myGen = g_app.nonNtfsScanGen.fetch_add(1, std::memory_order_acq_rel) + 1;
     g_app.nonNtfsScanBusy.store(true, std::memory_order_release);
 
     bool ignHidden = false, ignSys = false;
+    int prof = 0, maxDepth = 2, maxSec = 5;
     {
         std::shared_lock lock(g_app.settingsMutex);
         ignHidden = g_app.settings.ignoreHiddenItems;
         ignSys    = g_app.settings.ignoreSystemItems;
+        prof      = std::clamp(g_app.settings.netScanProfile, 0, 3);
+        maxDepth  = std::clamp(g_app.settings.netScanMaxDepth, 1, 32);
+        maxSec    = std::clamp(g_app.settings.netScanMaxSec, 2, 60);
     }
+    // 根据护服档位自动匹配条目上限与批次节流休眠，彻底避免高 IOPS 冲击共享服务器/NAS
+    size_t maxEntriesBudget = (prof == 0) ? 15000u : ((prof == 1) ? 50000u : ((prof == 2) ? 200000u : 80000u));
+    DWORD  paceSleepMs      = (prof == 0) ? 12u    : ((prof == 1) ? 6u     : ((prof == 2) ? 2u      : 8u));
+    uint64_t maxElapsedMs   = static_cast<uint64_t>(maxSec) * 1000ULL;
 
-    std::thread([dirPath, myGen, ignHidden, ignSys]() {
+    std::thread([dirPath, myGen, ignHidden, ignSys, maxDepth, maxEntriesBudget, maxElapsedMs, paceSleepMs]() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         auto isCancelled = [&]() {
             return !g_app.running.load(std::memory_order_relaxed) ||
@@ -4227,6 +4286,7 @@ void RunNonNtfsOnDemandScan(const std::wstring& dirPath) {
         std::vector<fsbar::engine::ChildEntry> items;
         uint64_t total = 0;
         DWORD rootErr = 0;
+        bool hitLimit = false;
 
         WIN32_FIND_DATAW fd{};
         std::wstring rootPat = makePattern(scanRoot);
@@ -4285,8 +4345,18 @@ void RunNonNtfsOnDemandScan(const std::wstring& dirPath) {
                 g_app.lastNonNtfsPath         = dirPath;
                 g_app.sharedData.currentPath  = dirPath;
                 g_app.sharedData.dirTotalSize = total;
-                g_app.sharedData.entries      = std::move(snapItems);
+                g_app.sharedData.isApprox     = hitLimit;
+                g_app.sharedData.entries      = snapItems;
                 g_app.sharedData.queryState   = 0;
+
+                if (isFinal) {
+                    auto& cache = g_app.netScanCache;
+                    cache.erase(std::remove_if(cache.begin(), cache.end(), [&](const NetScanCacheEntry& e) {
+                        return _wcsicmp(e.path.c_str(), dirPath.c_str()) == 0;
+                    }), cache.end());
+                    if (cache.size() >= 32) cache.erase(cache.begin());
+                    cache.push_back({ dirPath, total, std::move(snapItems), hitLimit, GetTickCount64() });
+                }
             }
             if (g_app.hwndBar && IsWindow(g_app.hwndBar)) {
                 PostMessageW(g_app.hwndBar, WM_APP_DATA_READY, 0, 0);
@@ -4294,17 +4364,19 @@ void RunNonNtfsOnDemandScan(const std::wstring& dirPath) {
             }
         };
 
-        // 迭代深度优先递归统计每个一级子目录的真实大小（跳过重解析点/符号链接，带总量与时间安全上限）
-        constexpr size_t   kMaxEntriesBudget = 250000;
-        constexpr uint64_t kMaxElapsedMs     = 20000;
-        uint64_t scanStartMs  = GetTickCount64();
-        uint64_t lastPublishMs = scanStartMs;
+        // 迭代深度优先递归统计（单线程 + 批次节流让步 + 深度/条目/耗时三重安全阀）
+        uint64_t scanStartMs    = GetTickCount64();
+        uint64_t lastPublishMs  = scanStartMs;
         size_t   visitedEntries = items.size();
+        size_t   dirsScanned    = 0;
 
         for (auto& topItem : items) {
             if (isCancelled()) return;
             if (!topItem.isDirectory) continue;
-            if (visitedEntries >= kMaxEntriesBudget || (GetTickCount64() - scanStartMs) >= kMaxElapsedMs) break;
+            if (visitedEntries >= maxEntriesBudget || (GetTickCount64() - scanStartMs) >= maxElapsedMs) {
+                hitLimit = true;
+                break;
+            }
 
             std::wstring subRoot = scanRoot;
             if (!subRoot.empty() && subRoot.back() != L'\\') subRoot.push_back(L'\\');
@@ -4313,17 +4385,26 @@ void RunNonNtfsOnDemandScan(const std::wstring& dirPath) {
             DWORD subAttr = GetFileAttributesW(subRoot.c_str());
             if (subAttr != INVALID_FILE_ATTRIBUTES && (subAttr & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
 
-            std::vector<std::wstring> dirStack;
+            std::vector<std::pair<std::wstring, int>> dirStack;
             dirStack.reserve(64);
-            dirStack.push_back(std::move(subRoot));
+            dirStack.emplace_back(std::move(subRoot), 1);
 
             uint64_t subTotal = 0;
             while (!dirStack.empty()) {
                 if (isCancelled()) return;
-                if (visitedEntries >= kMaxEntriesBudget || (GetTickCount64() - scanStartMs) >= kMaxElapsedMs) break;
+                if (visitedEntries >= maxEntriesBudget || (GetTickCount64() - scanStartMs) >= maxElapsedMs) {
+                    hitLimit = true;
+                    break;
+                }
 
-                std::wstring curDir = std::move(dirStack.back());
+                auto [curDir, curDepth] = std::move(dirStack.back());
                 dirStack.pop_back();
+
+                // 批次节流：每枚举 120 个目录主动让步，平滑压低对共享服务器/NAS 的元数据 IOPS
+                if (paceSleepMs > 0 && (++dirsScanned % 120) == 0) {
+                    Sleep(paceSleepMs);
+                    if (isCancelled()) return;
+                }
 
                 WIN32_FIND_DATAW sfd{};
                 std::wstring pat = makePattern(curDir);
@@ -4332,16 +4413,23 @@ void RunNonNtfsOnDemandScan(const std::wstring& dirPath) {
 
                 do {
                     if (wcscmp(sfd.cFileName, L".") == 0 || wcscmp(sfd.cFileName, L"..") == 0) continue;
-                    if (++visitedEntries >= kMaxEntriesBudget) break;
+                    if (++visitedEntries >= maxEntriesBudget) {
+                        hitLimit = true;
+                        break;
+                    }
                     if (ignHidden && (sfd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN)) continue;
                     if (ignSys && (sfd.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM)) continue;
 
                     if (sfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                        if ((sfd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && dirStack.size() < 4096) {
-                            std::wstring child = curDir;
-                            if (!child.empty() && child.back() != L'\\') child.push_back(L'\\');
-                            child += sfd.cFileName;
-                            dirStack.push_back(std::move(child));
+                        if ((sfd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                            if (curDepth < maxDepth && dirStack.size() < 4096) {
+                                std::wstring child = curDir;
+                                if (!child.empty() && child.back() != L'\\') child.push_back(L'\\');
+                                child += sfd.cFileName;
+                                dirStack.emplace_back(std::move(child), curDepth + 1);
+                            } else {
+                                hitLimit = true;
+                            }
                         }
                     } else {
                         uint64_t fsz = (static_cast<uint64_t>(sfd.nFileSizeHigh) << 32) | sfd.nFileSizeLow;
@@ -5056,13 +5144,32 @@ void BackgroundDataLoop() {
                     g_app.extDelayRemainSec.store(0, std::memory_order_relaxed);
                     snap.queryState = q;
                 } else {
-                    // 检查是否已有该路径的非 NTFS / 网络盘缓存快照
+                    // 检查 32 路径服务器/非 NTFS 缓存表（按用户设定的缓存有效期复用，切换目录零重复请求）
                     bool hasCachedNonNtfs = false;
+                    uint64_t cacheTtlMs = 0;
                     {
+                        std::shared_lock lock(g_app.settingsMutex);
+                        cacheTtlMs = static_cast<uint64_t>(std::clamp(g_app.settings.netScanCacheMin, 0, 120)) * 60000ULL;
+                    }
+                    {
+                        uint64_t nowMs = GetTickCount64();
                         std::lock_guard lock(g_app.dataMutex);
-                        if (g_app.lastNonNtfsPath == path && g_app.sharedData.currentPath == path && g_app.sharedData.queryState == 0) {
+                        for (auto it = g_app.netScanCache.rbegin(); it != g_app.netScanCache.rend(); ++it) {
+                            if (_wcsicmp(it->path.c_str(), path.c_str()) == 0) {
+                                if (cacheTtlMs > 0 && (nowMs - it->cachedAtMs) <= cacheTtlMs) {
+                                    snap.dirTotalSize = it->totalSize;
+                                    snap.entries      = it->entries;
+                                    snap.isApprox     = it->isApprox;
+                                    snap.queryState   = 0;
+                                    hasCachedNonNtfs  = true;
+                                }
+                                break;
+                            }
+                        }
+                        if (!hasCachedNonNtfs && g_app.lastNonNtfsPath == path && g_app.sharedData.currentPath == path && g_app.sharedData.queryState == 0) {
                             snap.dirTotalSize = g_app.sharedData.dirTotalSize;
                             snap.entries      = g_app.sharedData.entries;
+                            snap.isApprox     = g_app.sharedData.isApprox;
                             snap.queryState   = 0;
                             hasCachedNonNtfs  = true;
                         }
@@ -5391,8 +5498,9 @@ void PaintBar(HWND hwnd) {
         leftLabel = Tr(UiStr::BarIndexing, uiLang);
         g_app.leftFullTooltip = leftLabel;
     } else if (data.queryState == 0) {
-        leftLabel = std::wstring(Tr(UiStr::BarDirTotal, uiLang)) + FormatBytes(data.dirTotalSize);
-        g_app.leftFullTooltip = data.currentPath + Tr(UiStr::BarTipTotal, uiLang) + FormatBytes(data.dirTotalSize);
+        std::wstring approxMark = data.isApprox ? L"~" : L"";
+        leftLabel = std::wstring(Tr(UiStr::BarDirTotal, uiLang)) + approxMark + FormatBytes(data.dirTotalSize);
+        g_app.leftFullTooltip = data.currentPath + Tr(UiStr::BarTipTotal, uiLang) + approxMark + FormatBytes(data.dirTotalSize);
         if (g_app.hoveredIdx >= 0 && g_app.hoveredIdx < static_cast<int>(data.entries.size())) {
             const auto& he = data.entries[static_cast<size_t>(g_app.hoveredIdx)];
             std::wostringstream oss;
@@ -5835,6 +5943,8 @@ void UpdateSettingsTabVisibility(HWND hwnd, int tab) {
         IDC_LBL_POPUP_SIZE, IDC_COMBO_POPUP_SIZE, IDC_EDIT_POPUP_SCALE, IDC_LBL_POPUP_PCT,
         IDC_LBL_GUIDE_DUR, IDC_EDIT_GUIDE_DUR, IDC_LBL_GUIDE_SEC,
         IDC_LBL_EXT_REFRESH, IDC_COMBO_EXT_REFRESH, IDC_LBL_EXT_DELAY, IDC_EDIT_EXT_DELAY,
+        IDC_LBL_NET_PROFILE, IDC_COMBO_NET_PROFILE,
+        IDC_LBL_NET_DEPTH, IDC_EDIT_NET_DEPTH, IDC_LBL_NET_SEC, IDC_EDIT_NET_SEC, IDC_LBL_NET_CACHE, IDC_EDIT_NET_CACHE,
         IDC_GRP_FILTER, IDC_CHK_IGN_HIDDEN, IDC_CHK_IGN_SYSTEM,
         IDC_LBL_IGN_PRESET, IDC_COMBO_IGN_PRESET, IDC_BTN_ADD_PRESET,
         IDC_LBL_IGNORE_PATHS, IDC_EDIT_IGNORE_PATHS,
@@ -5986,8 +6096,8 @@ void LayoutSettingsWindow(HWND hwnd) {
     mv(IDC_LBL_LABEL_PX,     col2X + col2W - lblPxW, f3 + S(3), lblPxW, S(18));
 
     // ---------- Tab 1: 交互与过滤（含语言切换，严格约束 yDock + hDock + gapY + hFilt == py + ph）----------
-    int hDock = S(246);
-    int hFilt = std::max(S(130), ph - hDock - gapY);
+    int hDock = S(274);
+    int hFilt = std::max(S(126), ph - hDock - gapY);
     int yDock = py;
     int yFilt = yDock + hDock + gapY;
 
@@ -6043,6 +6153,18 @@ void LayoutSettingsWindow(HWND hwnd) {
     mv(IDC_COMBO_EXT_REFRESH, ix + S(70), d8, halfW - S(70), S(140));
     mv(IDC_LBL_EXT_DELAY,     col2X, d8 + S(3), S(68), S(18));
     mv(IDC_EDIT_EXT_DELAY,    col2X + S(70), d8, S(56), S(21));
+
+    int d9 = yDock + S(244);
+    mv(IDC_LBL_NET_PROFILE,   ix, d9 + S(3), S(68), S(18));
+    mv(IDC_COMBO_NET_PROFILE, ix + S(70), d9, halfW - S(70), S(140));
+    int nEdW = S(34), nLbl1W = S(28), nLbl2W = S(20), nLbl3W = S(38);
+    int nx = col2X;
+    mv(IDC_EDIT_NET_DEPTH, nx, d9, nEdW, S(21)); nx += nEdW + S(2);
+    mv(IDC_LBL_NET_DEPTH,  nx, d9 + S(3), nLbl1W, S(18)); nx += nLbl1W + S(4);
+    mv(IDC_EDIT_NET_SEC,   nx, d9, nEdW, S(21)); nx += nEdW + S(2);
+    mv(IDC_LBL_NET_SEC,    nx, d9 + S(3), nLbl2W, S(18)); nx += nLbl2W + S(4);
+    mv(IDC_EDIT_NET_CACHE, nx, d9, nEdW, S(21)); nx += nEdW + S(2);
+    mv(IDC_LBL_NET_CACHE,  nx, d9 + S(3), std::max(nLbl3W, col2X + col2W - nx), S(18));
 
     mv(IDC_GRP_FILTER, px, yFilt, pw, hFilt);
     int g1 = yFilt + S(20);
@@ -6212,6 +6334,10 @@ void RefreshSettingsWindowLanguage(HWND hwnd, int lang) {
     setTxt(IDC_LBL_POPUP_SIZE,    UiStr::LblPopupSize);
     setTxt(IDC_LBL_GUIDE_DUR,     UiStr::LblGuideDur);
     setTxt(IDC_LBL_GUIDE_SEC,     UiStr::LblGuideSecHint);
+    setTxt(IDC_LBL_NET_PROFILE,   UiStr::LblNetProfile);
+    setTxt(IDC_LBL_NET_DEPTH,     UiStr::LblNetDepth);
+    setTxt(IDC_LBL_NET_SEC,       UiStr::LblNetSec);
+    setTxt(IDC_LBL_NET_CACHE,     UiStr::LblNetCache);
     setTxt(IDC_LBL_EXT_REFRESH,   UiStr::LblExtRefresh);
     setTxt(IDC_LBL_EXT_DELAY,     UiStr::LblExtDelay);
     setTxt(IDC_CHK_IGN_HIDDEN,   UiStr::ChkIgnHidden);
@@ -6252,6 +6378,10 @@ void RefreshSettingsWindowLanguage(HWND hwnd, int lang) {
     RepopulateComboKeepSel(hwnd, IDC_COMBO_EXT_REFRESH, {
         Tr(UiStr::ExtModeAuto, lang), Tr(UiStr::ExtModeDelay, lang),
         Tr(UiStr::ExtModeManual, lang), Tr(UiStr::ExtModeDisabled, lang)
+    });
+    RepopulateComboKeepSel(hwnd, IDC_COMBO_NET_PROFILE, {
+        Tr(UiStr::NetProfLight, lang), Tr(UiStr::NetProfBalanced, lang),
+        Tr(UiStr::NetProfDeep, lang),  Tr(UiStr::NetProfCustom, lang)
     });
     RepopulateComboKeepSel(hwnd, IDC_COMBO_IGN_PRESET, {
         Tr(UiStr::PresetSys, lang), Tr(UiStr::PresetDev, lang), Tr(UiStr::PresetTemp, lang),
@@ -6345,6 +6475,10 @@ void PopulateSettingsControls(HWND hwnd, const UserSettings& cur) {
     int ppIdx = (cur.subdirPopupScale <= 92) ? 0 : ((cur.subdirPopupScale <= 112) ? 1 : ((cur.subdirPopupScale <= 137) ? 2 : 3));
     SendDlgItemMessageW(hwnd, IDC_COMBO_POPUP_SIZE,  CB_SETCURSEL, ppIdx, 0);
     SetDlgItemInt(hwnd, IDC_EDIT_POPUP_SCALE, std::clamp(cur.subdirPopupScale, 70, 200), FALSE);
+    SendDlgItemMessageW(hwnd, IDC_COMBO_NET_PROFILE, CB_SETCURSEL, std::clamp(cur.netScanProfile, 0, 3), 0);
+    SetDlgItemInt(hwnd, IDC_EDIT_NET_DEPTH, std::clamp(cur.netScanMaxDepth, 1, 32), FALSE);
+    SetDlgItemInt(hwnd, IDC_EDIT_NET_SEC,   std::clamp(cur.netScanMaxSec, 2, 60), FALSE);
+    SetDlgItemInt(hwnd, IDC_EDIT_NET_CACHE, std::clamp(cur.netScanCacheMin, 0, 120), FALSE);
     SendDlgItemMessageW(hwnd, IDC_COMBO_EXT_REFRESH, CB_SETCURSEL, std::clamp(cur.externalRefreshMode, 0, 3), 0);
     SetDlgItemInt(hwnd, IDC_EDIT_EXT_DELAY, std::clamp(cur.externalRefreshDelaySec, 1, 60), FALSE);
     EnableWindow(GetDlgItem(hwnd, IDC_EDIT_EXT_DELAY), cur.externalRefreshMode == 1 ? TRUE : FALSE);
@@ -6412,6 +6546,10 @@ UserSettings ReadSettingsFromControls(HWND hwnd) {
     s.guideBubbleDurationSec  = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_GUIDE_DUR, nullptr, FALSE)), 0, 60);
     s.quickMenuScale          = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_QMENU_SCALE, nullptr, FALSE)), 70, 200);
     s.subdirPopupScale        = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_POPUP_SCALE, nullptr, FALSE)), 70, 200);
+    s.netScanProfile          = std::clamp(getCombo(IDC_COMBO_NET_PROFILE, 0), 0, 3);
+    s.netScanMaxDepth         = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_NET_DEPTH, nullptr, FALSE)), 1, 32);
+    s.netScanMaxSec           = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_NET_SEC, nullptr, FALSE)), 2, 60);
+    s.netScanCacheMin         = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_NET_CACHE, nullptr, FALSE)), 0, 120);
     s.externalRefreshMode     = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_EXT_REFRESH, CB_GETCURSEL, 0, 0)), 0, 3);
     s.externalRefreshDelaySec = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_EXT_DELAY, nullptr, FALSE)), 1, 60);
     s.ignoreHiddenItems = (IsDlgButtonChecked(hwnd, IDC_CHK_IGN_HIDDEN) == BST_CHECKED);
@@ -6709,6 +6847,15 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             for (int k = 0; k < 4; ++k) SendMessageW(cbExtRef, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L""));
             addCtrl(L"STATIC", L"延迟(秒):", 0, IDC_LBL_EXT_DELAY);
             addCtrl(L"EDIT", L"3", WS_BORDER | ES_NUMBER, IDC_EDIT_EXT_DELAY);
+            addCtrl(L"STATIC", L"服务器扫描:", 0, IDC_LBL_NET_PROFILE);
+            HWND cbNetProf = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_COMBO_NET_PROFILE);
+            for (int k = 0; k < 4; ++k) SendMessageW(cbNetProf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L""));
+            addCtrl(L"EDIT", L"2", WS_BORDER | ES_NUMBER, IDC_EDIT_NET_DEPTH);
+            addCtrl(L"STATIC", L"层", 0, IDC_LBL_NET_DEPTH);
+            addCtrl(L"EDIT", L"5", WS_BORDER | ES_NUMBER, IDC_EDIT_NET_SEC);
+            addCtrl(L"STATIC", L"秒", 0, IDC_LBL_NET_SEC);
+            addCtrl(L"EDIT", L"10", WS_BORDER | ES_NUMBER, IDC_EDIT_NET_CACHE);
+            addCtrl(L"STATIC", L"分缓", 0, IDC_LBL_NET_CACHE);
 
             addCtrl(L"BUTTON", L"忽略隐藏目录与隐藏文件", BS_AUTOCHECKBOX, IDC_CHK_IGN_HIDDEN);
             addCtrl(L"BUTTON", L"忽略系统保护目录与文件", BS_AUTOCHECKBOX, IDC_CHK_IGN_SYSTEM);
@@ -6923,7 +7070,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             float sc = GetDpiScale(hwnd);
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
             mmi->ptMinTrackSize.x = ScalePx(600, sc);
-            mmi->ptMinTrackSize.y = ScalePx(585, sc);
+            mmi->ptMinTrackSize.y = ScalePx(612, sc);
             return 0;
         }
 
@@ -7195,6 +7342,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     id == IDC_COMBO_QMENU_SIZE || id == IDC_EDIT_QMENU_SCALE ||
                     id == IDC_COMBO_POPUP_SIZE || id == IDC_EDIT_POPUP_SCALE ||
                     id == IDC_COMBO_EXT_REFRESH || id == IDC_EDIT_EXT_DELAY ||
+                    id == IDC_COMBO_NET_PROFILE || id == IDC_EDIT_NET_DEPTH ||
+                    id == IDC_EDIT_NET_SEC || id == IDC_EDIT_NET_CACHE ||
                     id == IDC_EDIT_HEIGHT || id == IDC_EDIT_OPACITY || id == IDC_EDIT_RADIUS ||
                     id == IDC_EDIT_SEG_GAP || id == IDC_EDIT_FONT_SIZE || id == IDC_EDIT_LABEL_WIDTH ||
                     id == IDC_EDIT_IDLE_TITLE || (id >= IDC_EDIT_ICON_APP && id <= IDC_EDIT_ICON_ERROR)) {
@@ -7217,6 +7366,22 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                         int pct = (pSel >= 0 && pSel < 4) ? kPpPct[pSel] : 100;
                         g_app.populatingSettings = true;
                         SetDlgItemInt(hwnd, IDC_EDIT_POPUP_SCALE, pct, FALSE);
+                        g_app.populatingSettings = false;
+                    } else if (id == IDC_COMBO_NET_PROFILE && code == CBN_SELCHANGE) {
+                        int nSel = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_NET_PROFILE, CB_GETCURSEL, 0, 0));
+                        if (nSel >= 0 && nSel <= 2) {
+                            const int kDep[3] = { 2, 4, 16 };
+                            const int kSec[3] = { 5, 8, 20 };
+                            const int kCac[3] = { 10, 5, 3 };
+                            g_app.populatingSettings = true;
+                            SetDlgItemInt(hwnd, IDC_EDIT_NET_DEPTH, kDep[nSel], FALSE);
+                            SetDlgItemInt(hwnd, IDC_EDIT_NET_SEC,   kSec[nSel], FALSE);
+                            SetDlgItemInt(hwnd, IDC_EDIT_NET_CACHE, kCac[nSel], FALSE);
+                            g_app.populatingSettings = false;
+                        }
+                    } else if ((id == IDC_EDIT_NET_DEPTH || id == IDC_EDIT_NET_SEC || id == IDC_EDIT_NET_CACHE) && code == EN_CHANGE) {
+                        g_app.populatingSettings = true;
+                        SendDlgItemMessageW(hwnd, IDC_COMBO_NET_PROFILE, CB_SETCURSEL, 3, 0);
                         g_app.populatingSettings = false;
                     }
                     UserSettings live = ReadSettingsFromControls(hwnd);
@@ -7804,6 +7969,7 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                     }
                     if (!triggeredNtfs) {
+                        InvalidateNetScanCacheForPath(p);
                         PushDiagCode(L"NET_MANUAL_SCAN", 0, L"Manual click triggered network/non-NTFS scan");
                         RunNonNtfsOnDemandScan(p);
                     }
@@ -7961,10 +8127,7 @@ LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                     }
                     if (!didNtfs) {
-                        {
-                            std::lock_guard lock(g_app.dataMutex);
-                            g_app.lastNonNtfsPath.clear();
-                        }
+                        InvalidateNetScanCacheForPath(curP);
                         PushDiagCode(L"NET_REFRESH_REQ", 0, L"Manual menu refresh triggered network/non-NTFS scan");
                         RunNonNtfsOnDemandScan(curP);
                     }
