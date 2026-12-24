@@ -6546,7 +6546,7 @@ UserSettings ReadSettingsFromControls(HWND hwnd) {
     s.guideBubbleDurationSec  = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_GUIDE_DUR, nullptr, FALSE)), 0, 60);
     s.quickMenuScale          = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_QMENU_SCALE, nullptr, FALSE)), 70, 200);
     s.subdirPopupScale        = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_POPUP_SCALE, nullptr, FALSE)), 70, 200);
-    s.netScanProfile          = std::clamp(getCombo(IDC_COMBO_NET_PROFILE, 0), 0, 3);
+    s.netScanProfile          = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_COMBO_NET_PROFILE, CB_GETCURSEL, 0, 0)), 0, 3);
     s.netScanMaxDepth         = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_NET_DEPTH, nullptr, FALSE)), 1, 32);
     s.netScanMaxSec           = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_NET_SEC, nullptr, FALSE)), 2, 60);
     s.netScanCacheMin         = std::clamp(static_cast<int>(GetDlgItemInt(hwnd, IDC_EDIT_NET_CACHE, nullptr, FALSE)), 0, 120);
