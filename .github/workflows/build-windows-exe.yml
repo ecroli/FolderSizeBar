@@ -49,11 +49,17 @@ jobs:
             throw "Launch-VsDevShell.ps1 not found at: $devShell"
           }
 
+          Write-Host "=== Compiling Application Icon Resource (FolderSizeBar.rc) ==="
+          & rc.exe /nologo /fo FolderSizeBar.res FolderSizeBar.rc
+          if ($LASTEXITCODE -ne 0) {
+            throw "rc.exe resource compilation failed with exit code $LASTEXITCODE"
+          }
+
           Write-Host "=== Compiling FolderSizeBar_App.cpp ==="
           & cl /nologo /utf-8 /std:c++20 /O2 /EHsc /W4 /DUNICODE /D_UNICODE `
-            FolderSizeBar_App.cpp `
+            FolderSizeBar_App.cpp FolderSizeBar.res `
             user32.lib gdi32.lib gdiplus.lib ole32.lib oleaut32.lib `
-            shell32.lib shlwapi.lib advapi32.lib dwmapi.lib `
+            shell32.lib shlwapi.lib advapi32.lib dwmapi.lib mpr.lib `
             /link /SUBSYSTEM:WINDOWS /OUT:FolderSizeBar.exe
           if ($LASTEXITCODE -ne 0) {
             throw "cl.exe compilation failed with exit code $LASTEXITCODE"
